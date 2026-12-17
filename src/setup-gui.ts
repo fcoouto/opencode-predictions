@@ -11,7 +11,7 @@ import {
 import { setupText } from "./setup-copy.ts"
 import { contextFileRow } from "./setup-gui-context.ts"
 import { createGUISetupAPI } from "./setup-gui-api.ts"
-import { modelSections, patternDialog } from "./setup-gui-models.ts"
+import { modelSections, patternDialog, syncModelPreview } from "./setup-gui-models.ts"
 
 export { setupText }
 
@@ -181,6 +181,7 @@ export function registerSetupGUI(
       open(next)
       return
     }
+    syncModelPreview(pageCtx)
     signal.fire()
   }
 

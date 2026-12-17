@@ -392,7 +392,7 @@ test("page orders Behavior, Models, Advanced with exact labels and Advanced coll
     await h.idle()
     const tree = h.render()
     const lists = findAll(tree, n => n.kind === "settingsList" && typeof n.props?.title === "string")
-    assert.deepEqual(lists.map(l => l.props.title), ["Behavior", "Advanced"])
+    assert.deepEqual(lists.map(l => l.props.title), ["Behavior", "Models", "Group 1 — Tried first", "Group 2 — If Group 1 fails", "Advanced"])
 
     const behaviorRows = findAll(lists[0], n => n.kind === "settingsRow")
     assert.deepEqual(
