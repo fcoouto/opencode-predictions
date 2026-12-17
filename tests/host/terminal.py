@@ -72,11 +72,11 @@ def screen_text():
 
 def painted(expected, text=None):
     """True when the screen paints expected text; the CLI may omit blank cells between words."""
-    squash = lambda value: re.sub(r"\s+", "", value)
-    return squash(expected) in squash(screen_text() if text is None else text)
+    return re.sub(r"\s+", "", expected) in re.sub(r"\s+", "", screen_text() if text is None else text)
 
 def palette_open():
-    return "commands" in screen_text().lower()
+    """Only the open palette paints these: v2.3.2 titles it "Commands", v2.6.x shows "Search commands". The footer's "commands" never matches."""
+    return painted("Commands") or painted("Search commands")
 
 def capture(name):
     directory_ = os.environ.get("PREDICTIONS_CAPTURE_DIR")
