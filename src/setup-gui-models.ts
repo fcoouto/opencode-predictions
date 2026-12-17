@@ -15,12 +15,10 @@ type PatternSession = {
 type PatternState = {
   editor: ReturnType<DesktopHost["editor"]>
   signal: ReturnType<DesktopHost["signal"]>
-  lastSeenSession?: number
-  lastExternalData?: Record<string, unknown>
   session?: PatternSession
 }
 
-const previewTimers = new WeakMap<DesktopHost, ReturnType<typeof setTimeout>>()
+const previewTimers = new WeakMap<SetupPageContext, ReturnType<typeof setTimeout>>()
 const patternStates = new WeakMap<DesktopHost, PatternState>()
 let nextPatternSessionId = 0
 
@@ -33,11 +31,16 @@ function readDraftGroups(fields: SettingsInput | undefined): string[][] {
   }
 }
 
-function clearPreviewTimer(host: DesktopHost) {
-  const timer = previewTimers.get(host)
+function clearPreviewTimer(ctx: SetupPageContext) {
+  const timer = previewTimers.get(ctx)
   if (timer === undefined) return
   clearTimeout(timer)
-  previewTimers.delete(host)
+  previewTimers.delete(ctx)
+}
+
+/** Cancels this page's pending match preview so none runs after the page is disposed. */
+export function cancelModelPreview(ctx: SetupPageContext): void {
+  clearPreviewTimer(ctx)
 }
 
 /** Schedules or cancels the debounced metadata-only match preview outside render. */
@@ -46,14 +49,14 @@ export function syncModelPreview(ctx: SetupPageContext): void {
   const value = ctx.state()
   const groups = readDraftGroups(value?.fields)
   if (!ed || !value?.snapshot || !groups.length || value.preview || value.previewing || value.previewError || value.loading || value.saving) {
-    clearPreviewTimer(ctx.host)
+    clearPreviewTimer(ctx)
     return
   }
-  clearPreviewTimer(ctx.host)
+  clearPreviewTimer(ctx)
   previewTimers.set(
-    ctx.host,
+    ctx,
     setTimeout(() => {
-      previewTimers.delete(ctx.host)
+      previewTimers.delete(ctx)
       if (ctx.editor() !== ed) return
       const latest = ctx.state()
       if (
@@ -105,6 +108,20 @@ function entryDetail(selector: string, catalog: readonly CatalogModel[]): string
     return parsed.model.providerID + "/" + parsed.model.id + (parsed.variant ? ` · Reasoning: ${parsed.variant}` : "")
   }
   return selector.includes("*") ? "Pattern" : undefined
+}
+
+/**
+ * Starts an action from a press. Psychoscript does not await press handlers, so the handler returns nothing
+ * and a failed action is reported here instead of becoming an unhandled rejection.
+ */
+function press(ctx: SetupPageContext, action: () => unknown): () => void {
+  return () => {
+    void (async () => {
+      await action()
+    })().catch(() => {
+      ctx.host.toast({ title: "Could not update models", variant: "error", persistent: false, duration: 8000 })
+    })
+  }
 }
 
 function swap<T>(items: readonly T[], from: number, to: number): T[] {
@@ -221,7 +238,6 @@ function openPatternDialog(ctx: SetupPageContext, options: { initial?: string; o
   const state = getPatternState(ctx.host)
   const sessionId = ++nextPatternSessionId
   state.session = { id: sessionId, onDone: options.onDone }
-  state.lastSeenSession = sessionId
   state.editor.set(options.initial ?? "")
   ctx.openPattern({
     sessionId,
@@ -390,7 +406,7 @@ export function modelSections(ctx: SetupPageContext): unknown[] {
             size: "small",
             variant: "contrast",
             disabled: isLocked,
-            onPress: () => addModel(ctx, "new"),
+            onPress: press(ctx, () => addModel(ctx, "new")),
           }),
           ui.button({
             key: "predictions-models-add-pattern",
@@ -413,7 +429,7 @@ export function modelSections(ctx: SetupPageContext): unknown[] {
             variant: "neutral",
             menuTrigger: true,
             disabled: isLocked,
-            onPress: () => openAddMenu(ctx, "predictions-models-add-group", "Add group", "new"),
+            onPress: press(ctx, () => openAddMenu(ctx, "predictions-models-add-group", "Add group", "new")),
           }),
           ui.iconButton({
             key: "predictions-models-refresh",
@@ -422,8 +438,9 @@ export function modelSections(ctx: SetupPageContext): unknown[] {
             help: "Refresh matches",
             size: "small",
             variant: "ghost-muted",
-            disabled: isLocked || Boolean(currentState.previewing),
-            onPress: () => ctx.editor()?.preview(),
+            busy: Boolean(currentState.previewing),
+            disabled: isLocked,
+            onPress: press(ctx, () => ctx.editor()?.preview()),
           }),
         ])
 
@@ -472,7 +489,7 @@ export function modelSections(ctx: SetupPageContext): unknown[] {
         variant: "neutral",
         menuTrigger: true,
         disabled: isLocked,
-        onPress: () => openAddMenu(ctx, `predictions-group-${index}-add`, `Add to Group ${index + 1}`, index),
+        onPress: press(ctx, () => openAddMenu(ctx, `predictions-group-${index}-add`, `Add to Group ${index + 1}`, index)),
       }),
       ui.iconButton({
         key: `predictions-group-${index}-actions`,
@@ -482,7 +499,7 @@ export function modelSections(ctx: SetupPageContext): unknown[] {
         variant: "ghost",
         menuTrigger: true,
         disabled: isLocked,
-        onPress: () => openGroupActionsMenu(ctx, index),
+        onPress: press(ctx, () => openGroupActionsMenu(ctx, index)),
       }),
     ])
 
@@ -509,7 +526,7 @@ export function modelSections(ctx: SetupPageContext): unknown[] {
           size: "small",
           variant: "neutral",
           disabled: isLocked,
-          onPress: () => editEntry(ctx, index, entry),
+          onPress: press(ctx, () => editEntry(ctx, index, entry)),
         }),
         ui.iconButton({
           key: `predictions-entry-${index}-${entry}-actions`,
@@ -519,7 +536,7 @@ export function modelSections(ctx: SetupPageContext): unknown[] {
           variant: "ghost",
           menuTrigger: true,
           disabled: isLocked,
-          onPress: () => openEntryActionsMenu(ctx, index, entry, selector, catalog),
+          onPress: press(ctx, () => openEntryActionsMenu(ctx, index, entry, selector, catalog)),
         }),
       ])
 
@@ -553,31 +570,19 @@ export function patternDialog(ctx: SetupPageContext, data: Record<string, unknow
   const state = getPatternState(ctx.host)
   state.signal.version()
 
-  if (typeof data.sessionId === "number") {
-    if (state.lastSeenSession !== data.sessionId) {
-      state.lastSeenSession = data.sessionId
-      state.editor.set(typeof data.initial === "string" ? data.initial : "")
-    }
-  } else if (state.lastExternalData !== data) {
-    state.lastExternalData = data
-    state.editor.set(typeof data.initial === "string" ? data.initial : "")
-  }
-
+  // Render only reads. openPatternDialog seeds the editor before the dialog opens.
   const editing = typeof data.initial === "string"
   const trimmed = state.editor.text().trim()
   const problem = trimmed ? validateSettings({ models: [[trimmed]] })[0]?.message : undefined
 
+  // Close first, then apply, so the draft re-renders with no modal open. A dialog whose session is no longer live changes nothing.
   const submit = () => {
     const text = state.editor.text().trim()
     if (!text) return
     if (validateSettings({ models: [[text]] })[0]?.message) return
-    const activeSession = state.session && state.session.id === data.sessionId ? state.session : undefined
-    if (activeSession) {
-      activeSession.onDone(text)
-    } else if (typeof data.onDone === "function") {
-      ;(data.onDone as (selector: string) => void)(text)
-    }
+    const liveSession = state.session && state.session.id === data.sessionId ? state.session : undefined
     ctx.host.dialogs.close()
+    liveSession?.onDone(text)
   }
 
   const ui = ctx.host.ui

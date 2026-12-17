@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { registerSetupGUI, setupText, type SetupRegister } from "../src/setup-gui.ts"
-import { settingKeys, type SaveInput, type SetupSnapshot } from "../src/setup.ts"
+import { settingKeys, validateSettings, type SaveInput, type SetupSnapshot } from "../src/setup.ts"
 import type { CatalogModel } from "../src/models.ts"
 import type { HostResponse } from "../src/adapters/desktop-host.ts"
 import { createFakeHost, type FakeHostOverrides } from "./desktop-fake-host.ts"
@@ -10,6 +10,13 @@ const waitMs = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 
 async function flushMicrotasks(rounds = 32) {
   for (let i = 0; i < rounds; i++) await Promise.resolve()
+}
+
+// Psychoscript does not await press handlers, so a press returns before its action finishes; settle the chain here.
+async function press(node: FakeUiNode | undefined) {
+  assert.ok(node, "pressed control must exist")
+  node.props.onPress()
+  await flushMicrotasks(64)
 }
 
 async function waitUntil(predicate: () => boolean, label: string, timeoutMs = 2500) {
@@ -107,6 +114,12 @@ function findField(root: unknown, label: string): FakeUiNode | undefined {
   return findNode(root, n => n.kind === "field" && n.props?.label === label)
 }
 
+// ui.text(message, options): the fake host keeps the options object among the children, so read it by shape, not by index.
+function textRole(node: FakeUiNode): unknown {
+  const options = node.children.find((child): child is { role?: unknown } => typeof child === "object" && child !== null && "role" in child)
+  return options?.role
+}
+
 function makeMemoView() {
   const cache = new Map<string, { version: string; result: unknown }>()
   return {
@@ -142,6 +155,7 @@ type HarnessOptions = {
   writable?: boolean
   reason?: string
   previewError?: boolean
+  previewFailsFrom?: number
   confirmAnswer?: boolean
   overrides?: FakeHostOverrides
 }
@@ -287,7 +301,7 @@ function createModelsHarness(options: HarnessOptions = {}) {
         }
         if (method === "previewSettings") {
           previews += 1
-          if (options.previewError) {
+          if (options.previewError || (options.previewFailsFrom !== undefined && previews >= options.previewFailsFrom)) {
             return { ok: false, status: 500, text: "preview failed", error: "preview failed" }
           }
           const reqFields = (input as { fields?: { models?: string[][] } }).fields ?? {}
@@ -409,7 +423,8 @@ function createModelsHarness(options: HarnessOptions = {}) {
     assert.equal(typeof trigger.props.key, "string", `menu trigger "${label}" must set a key for anchoring`)
     queuedMenuAnswer = pick
     const beforeCount = menus.length
-    await trigger.props.onPress()
+    trigger.props.onPress()
+    await flushMicrotasks(64)
     assert.equal(menus.length, beforeCount + 1, `menu "${label}" should open`)
     const call = menus.at(-1)!
     assert.equal(call.anchorKey, trigger.props.key)
@@ -474,6 +489,11 @@ function createModelsHarness(options: HarnessOptions = {}) {
     },
     render,
     renderDialog,
+    renderDialogWith(data: Record<string, unknown>) {
+      const spec = registeredDialogs.get("predictions-pattern")
+      assert.ok(spec, "pattern dialog must be registered")
+      return spec.render(data)
+    },
     idle,
     openMenu,
     entryTitles,
@@ -617,7 +637,7 @@ test("Add group and per-group Add menu add patterns and models to the right dest
     assert.ok(collectTexts(dialogTree).includes("Add a model pattern"))
     findField(dialogTree, "Model pattern")!.props.editor.set("local/family-*")
     dialogTree = h.renderDialog()
-    await findButton(dialogTree, "Add pattern")!.props.onPress()
+    await press(findButton(dialogTree, "Add pattern")!)
     assert.equal(h.dialogOpen, false)
     assert.deepEqual(h.entryTitles(), ["1. Model B", "2. local/family-*"])
 
@@ -636,7 +656,7 @@ test("Add a model picks a model then a reasoning level", async () => {
   try {
     await h.idle()
     h.setSelectAnswers("Family A", "high")
-    await findButton(h.render(), "Add a model")!.props.onPress()
+    await press(findButton(h.render(), "Add a model")!)
 
     assert.equal(h.selects.length, 2)
     const [model, reasoning] = h.selects
@@ -670,7 +690,7 @@ test("a model without reasoning levels needs one pick, and a disabled model says
   try {
     await h.idle()
     h.setSelectAnswers("Model B")
-    await findButton(h.render(), "Add a model")!.props.onPress()
+    await press(findButton(h.render(), "Add a model")!)
 
     assert.equal(h.selects.length, 1)
     assert.equal(h.selects[0].options.find(o => o.label === "Model C")?.description, "off/c — disabled")
@@ -685,7 +705,7 @@ test("dismissing the reasoning step adds nothing", async () => {
   try {
     await h.idle()
     h.setSelectAnswers("Family A", null)
-    await findButton(h.render(), "Add a model")!.props.onPress()
+    await press(findButton(h.render(), "Add a model")!)
 
     assert.equal(h.selects.length, 2)
     assert.deepEqual(h.entryTitles(), [])
@@ -699,7 +719,7 @@ test("an empty catalog explains itself", async () => {
   const h = createModelsHarness({ fields: {}, catalog: [] })
   try {
     await h.idle()
-    await findButton(h.render(), "Add a model")!.props.onPress()
+    await press(findButton(h.render(), "Add a model")!)
 
     assert.equal(h.alerts.length, 1)
     assert.equal(h.selects.length, 0)
@@ -719,7 +739,7 @@ test("Edit on a model reopens the pickers on the current choice", async () => {
     assert.doesNotMatch(desc, /#low/)
 
     h.setSelectAnswers("Family A", "high")
-    await findEditButton(h.render(), "predictions-entry-0-0")!.props.onPress()
+    await press(findEditButton(h.render(), "predictions-entry-0-0")!)
 
     assert.equal(h.selects.length, 2)
     const [model, reasoning] = h.selects
@@ -745,7 +765,7 @@ test("Edit on a pattern opens the pattern dialog filled in", async () => {
   try {
     await h.idle()
     assert.match(findRow(h.render(), "predictions-entry-0-0")!.props.description, /Pattern/)
-    await findEditButton(h.render(), "predictions-entry-0-0")!.props.onPress()
+    await press(findEditButton(h.render(), "predictions-entry-0-0")!)
 
     assert.equal(h.dialogOpen, true)
     let dialogTree = h.renderDialog()
@@ -755,7 +775,7 @@ test("Edit on a pattern opens the pattern dialog filled in", async () => {
 
     field.props.editor.set("local/b*")
     dialogTree = h.renderDialog()
-    await findButton(dialogTree, "Save pattern")!.props.onPress()
+    await press(findButton(dialogTree, "Save pattern")!)
 
     assert.equal(h.dialogOpen, false)
     assert.deepEqual(h.entryTitles(), ["1. local/b*"])
@@ -769,7 +789,7 @@ test("Edit on a model that left the catalog falls back to the pattern dialog", a
   const h = createModelsHarness({ fields: { models: [["local/gone#low"]] } })
   try {
     await h.idle()
-    await findEditButton(h.render(), "predictions-entry-0-0")!.props.onPress()
+    await press(findEditButton(h.render(), "predictions-entry-0-0")!)
     assert.equal(h.dialogOpen, true)
     const dialogTree = h.renderDialog()
     assert.ok(collectTexts(dialogTree).includes("Edit model pattern"))
@@ -784,7 +804,7 @@ test("Edit replaces only the entry at its own position", async () => {
   try {
     await h.idle()
     h.setSelectAnswers("Family A", "Default reasoning")
-    await findEditButton(h.render(), "predictions-entry-0-1")!.props.onPress()
+    await press(findEditButton(h.render(), "predictions-entry-0-1")!)
     assert.deepEqual(h.entryTitles(), ["1. Model B", "2. Family A"])
   } finally {
     h.dispose()
@@ -828,7 +848,7 @@ test("a picker result is dropped when the page switched server while it was open
     await h.idle()
     h.holdNextSelect()
     h.setSelectAnswers("Family A", "high")
-    const editPromise = findEditButton(h.render(), "predictions-entry-0-0")!.props.onPress()
+    findEditButton(h.render(), "predictions-entry-0-0")!.props.onPress()
     await waitUntil(() => h.selects.length === 1, "picker opened")
 
     h.switchServer("remote-host")
@@ -836,7 +856,6 @@ test("a picker result is dropped when the page switched server while it was open
     await h.idle()
 
     h.releaseHeldSelect()
-    await editPromise
     await flushMicrotasks()
 
     assert.deepEqual(h.entryTitles(), ["1. Model B"])
@@ -850,7 +869,7 @@ test("patterns stay patterns, invalid ones are blocked, zero-match warnings stay
   const h = createModelsHarness({ fields: {} })
   try {
     await h.idle()
-    await findButton(h.render(), "Add model pattern")!.props.onPress()
+    await press(findButton(h.render(), "Add model pattern")!)
     assert.equal(h.dialogOpen, true)
 
     let dialogTree = h.renderDialog()
@@ -859,13 +878,17 @@ test("patterns stay patterns, invalid ones are blocked, zero-match warnings stay
     dialogTree = h.renderDialog()
     assert.equal(findField(dialogTree, "Model pattern")!.props.invalid, true)
     assert.equal(findButton(dialogTree, "Add pattern")!.props.disabled, true)
-    assert.ok(findNode(dialogTree, n => n.kind === "text" && (n.children?.[0] as any)?.role === "alert"))
+    const problem = validateSettings({ models: [["no-slash"]] })[0]?.message
+    assert.ok(problem, "validation names the invalid pattern")
+    const problemText = findNode(dialogTree, n => n.kind === "text" && n.props === problem)
+    assert.ok(problemText, "the validation message is shown under the field")
+    assert.equal(textRole(problemText), "alert")
 
     field.props.editor.set("local/missing-*")
     dialogTree = h.renderDialog()
     assert.equal(findField(dialogTree, "Model pattern")!.props.invalid, false)
     assert.equal(findButton(dialogTree, "Add pattern")!.props.disabled, false)
-    await findButton(dialogTree, "Add pattern")!.props.onPress()
+    await press(findButton(dialogTree, "Add pattern")!)
 
     assert.equal(h.dialogOpen, false)
     await waitUntil(
@@ -978,6 +1001,216 @@ test("previewError shows status message and unavailable match summary", async ()
     await h.idle()
     await waitUntil(() => /Match count unavailable/.test(findRow(h.render(), "predictions-group-0")?.props.title ?? ""), "previewError shown")
     assert.ok(collectTexts(h.render()).some(t => /Model preview is unavailable/.test(t)))
+  } finally {
+    h.dispose()
+  }
+})
+
+test("rendering the pattern dialog only reads: a foreign session never overwrites the field", async () => {
+  const h = createModelsHarness({ fields: {} })
+  try {
+    await h.idle()
+    await press(findButton(h.render(), "Add model pattern"))
+    findField(h.renderDialog(), "Model pattern")!.props.editor.set("local/keep-*")
+
+    h.renderDialogWith({ sessionId: 999, initial: "other" })
+    h.renderDialogWith({ initial: "other" })
+
+    assert.equal(findField(h.renderDialog(), "Model pattern")!.props.editor.text(), "local/keep-*")
+  } finally {
+    h.dispose()
+  }
+})
+
+test("a pattern dialog without its live session closes and changes nothing", async () => {
+  const h = createModelsHarness({ fields: {} })
+  try {
+    await h.idle()
+    await press(findButton(h.render(), "Add model pattern"))
+    findField(h.renderDialog(), "Model pattern")!.props.editor.set("local/stale-*")
+    let foreignDone = 0
+
+    await press(
+      findButton(
+        h.renderDialogWith({
+          sessionId: 999,
+          onDone: () => {
+            foreignDone += 1
+          },
+        }),
+        "Add pattern",
+      ),
+    )
+
+    assert.equal(h.dialogOpen, false)
+    assert.equal(foreignDone, 0)
+    assert.deepEqual(h.entryTitles(), [])
+  } finally {
+    h.dispose()
+  }
+})
+
+test("a pattern picked for Edit applies only after the dialog has closed", async () => {
+  const dialogOpenAtFocus: boolean[] = []
+  const probe: { dialogOpen?: () => boolean } = {}
+  const h = createModelsHarness({
+    fields: { models: [["local/family-*"]] },
+    overrides: {
+      layout: {
+        focus: key => {
+          if (key.endsWith("-edit")) dialogOpenAtFocus.push(probe.dialogOpen?.() ?? true)
+        },
+      },
+    },
+  })
+  probe.dialogOpen = () => h.dialogOpen
+  try {
+    await h.idle()
+    await press(findEditButton(h.render(), "predictions-entry-0-0"))
+    findField(h.renderDialog(), "Model pattern")!.props.editor.set("local/b*")
+
+    await press(findButton(h.renderDialog(), "Save pattern"))
+
+    assert.deepEqual(h.entryTitles(), ["1. local/b*"])
+    assert.deepEqual(dialogOpenAtFocus, [false])
+  } finally {
+    h.dispose()
+  }
+})
+
+test("a pattern dialog result is dropped when the page switched server while the dialog was open", async () => {
+  const h = createModelsHarness({ fields: {} })
+  try {
+    await h.idle()
+    await press(findButton(h.render(), "Add model pattern"))
+    findField(h.renderDialog(), "Model pattern")!.props.editor.set("local/late-*")
+    h.switchServer("remote-host")
+    await h.idle()
+
+    await press(findButton(h.renderDialog(), "Add pattern"))
+
+    assert.equal(h.dialogOpen, false)
+    assert.deepEqual(h.entryTitles(), [])
+    assert.equal(findButton(h.render(), "Save changes")!.props.disabled, true)
+  } finally {
+    h.dispose()
+  }
+})
+
+test("a remove-several-models confirmation is dropped when the page switched server while it was open", async () => {
+  let answerConfirm: ((answer: boolean) => void) | undefined
+  const h = createModelsHarness({
+    fields: { models: [["local/b", "local/family/a#low"]] },
+    overrides: {
+      dialogs: {
+        confirm: () =>
+          new Promise<boolean>(resolve => {
+            answerConfirm = resolve
+          }),
+      },
+    },
+  })
+  try {
+    await h.idle()
+    await h.openMenu("Group 1 actions", "Remove group")
+    await waitUntil(() => answerConfirm !== undefined, "confirmation opened")
+
+    h.switchServer("remote-host")
+    await h.idle()
+    answerConfirm!(true)
+    await flushMicrotasks()
+
+    assert.deepEqual(h.entryTitles(), ["1. Model B", "2. Family A"])
+    assert.equal(h.saves.length, 0)
+  } finally {
+    h.dispose()
+  }
+})
+
+test("a failed action reports a safe toast instead of an unhandled rejection", async () => {
+  const h = createModelsHarness({
+    fields: {},
+    overrides: {
+      dialogs: {
+        select: async () => {
+          throw new Error("provider secret detail")
+        },
+      },
+    },
+  })
+  try {
+    await h.idle()
+    await press(findButton(h.render(), "Add a model"))
+    await waitUntil(() => h.host.calls.toasts.length === 1, "failure toast")
+
+    const [toast] = h.host.calls.toasts
+    assert.equal(toast.variant, "error")
+    assert.equal(toast.description, undefined)
+    assert.doesNotMatch(JSON.stringify(toast), /provider secret/)
+    assert.deepEqual(h.entryTitles(), [])
+  } finally {
+    h.dispose()
+  }
+})
+
+test("Refresh matches shows busy while the counts are recomputed", async () => {
+  const h = createModelsHarness()
+  try {
+    await h.idle()
+    const refresh = () => findTrigger(h.render(), "Refresh matches")!
+    assert.equal(refresh().props.busy, false)
+
+    refresh().props.onPress()
+    assert.equal(refresh().props.busy, true)
+
+    await flushMicrotasks(64)
+    assert.equal(refresh().props.busy, false)
+  } finally {
+    h.dispose()
+  }
+})
+
+test("a failed preview leaves no stale match count", async () => {
+  const h = createModelsHarness({ previewFailsFrom: 2 })
+  try {
+    await h.idle()
+    await waitUntil(() => /1 model matches now/.test(findRow(h.render(), "predictions-group-0")?.props.title ?? ""), "first count shown")
+
+    await press(findTrigger(h.render(), "Refresh matches"))
+
+    assert.equal(findRow(h.render(), "predictions-group-0")!.props.title, "Match count unavailable")
+    assert.ok(collectTexts(h.render()).some(t => /Model preview is unavailable/.test(t)))
+    assert.equal(h.previews, 2)
+  } finally {
+    h.dispose()
+  }
+})
+
+test("disposing the page cancels the pending match preview", async t => {
+  const scheduled: { handle: unknown; ms: unknown }[] = []
+  const cleared: unknown[] = []
+  const realSetTimeout = globalThis.setTimeout
+  const realClearTimeout = globalThis.clearTimeout
+  t.mock.method(globalThis, "setTimeout", (callback: () => void, ms?: number) => {
+    const handle = realSetTimeout(callback, ms)
+    scheduled.push({ handle, ms })
+    return handle
+  })
+  t.mock.method(globalThis, "clearTimeout", (handle?: unknown) => {
+    cleared.push(handle)
+    realClearTimeout(handle as ReturnType<typeof realSetTimeout>)
+  })
+
+  const h = createModelsHarness()
+  try {
+    await h.idle()
+    const pending = scheduled.filter(item => item.ms === 300).at(-1)
+    assert.ok(pending, "load schedules the debounced preview")
+
+    h.dispose()
+    assert.ok(cleared.includes(pending.handle), "dispose clears the pending preview timer")
+    await waitMs(350)
+    assert.equal(h.previews, 0)
   } finally {
     h.dispose()
   }
