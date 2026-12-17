@@ -6,7 +6,22 @@ const off = (conn: Connection): Off => () => conn.Disconnect()
 
 export function createHost(ctx: WindowContext): DesktopHost {
   const { Composer, Sessions, Servers, Server, Dialog, Menu, Toast, Layout, Commands, System, App, Store } = ctx.services
-  const ui = require("@opencode/ui") as unknown as DesktopHost["ui"]
+  const editors = new WeakMap<object, Editor>()
+  const rawUi = require("@opencode/ui") as unknown as DesktopHost["ui"]
+  const ui: DesktopHost["ui"] = new Proxy(rawUi, {
+    get(target, prop, receiver) {
+      if (prop === "field") {
+        return (props: Record<string, unknown>) => {
+          const rawEditor =
+            props && typeof props === "object" && "editor" in props && props.editor && typeof props.editor === "object"
+              ? editors.get(props.editor)
+              : undefined
+          return target.field(rawEditor ? { ...props, editor: rawEditor } : props)
+        }
+      }
+      return Reflect.get(target, prop, receiver)
+    },
+  })
 
   return {
     composer: {
@@ -142,11 +157,13 @@ export function createHost(ctx: WindowContext): DesktopHost {
     },
     editor(initial) {
       const ed = ctx.CreateEditor(initial)
-      return {
+      const handle = {
         text: () => ed.Text(),
-        set: text => ed.SetText(text),
-        onChange: fn => off(ed.Changed.Connect(fn)),
+        set: (text: string) => ed.SetText(text),
+        onChange: (fn: (text: string) => void) => off(ed.Changed.Connect(fn)),
       }
+      editors.set(handle, ed)
+      return handle
     },
     ui,
   }
@@ -162,6 +179,15 @@ export default plugin.defineWindow(ctx => {
         title: spec.title,
         size: "large",
         render: (_view, props) => spec.render(props.data ?? {}) as UiNode,
+      }),
+    page: spec =>
+      ctx.AddSettingsPage({
+        id: spec.id,
+        title: spec.title,
+        icon: spec.icon,
+        entries: spec.entries,
+        render: (view, props) =>
+          spec.render(view as unknown as Parameters<typeof spec.render>[0], props) as UiNode,
       }),
   })
   ctx.Disposing.Connect(() => app.dispose())

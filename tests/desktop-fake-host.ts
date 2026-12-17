@@ -15,6 +15,7 @@ export type FakeHost = DesktopHost & {
     focus(f: boolean): void
     session(s: HostSession): void
     routed(s?: HostSession): void
+    servers(list?: { key: string; isLocal: boolean; current: boolean }[]): void
     event(e: { type: string; data?: any; serverId?: string; directory?: string }): void
   }
   respond: {
@@ -44,6 +45,9 @@ export function createFakeHost(overrides: FakeHostOverrides = {}): FakeHost {
   let composerText = ""
   let composerFocused = true
   let routedSession: HostSession | undefined
+  let serversList: { key: string; isLocal: boolean; current: boolean }[] = [
+    { key: "local", isLocal: true, current: true },
+  ]
   let nextID = 0
 
   const textListeners = new Set<(text: string) => void>()
@@ -105,7 +109,7 @@ export function createFakeHost(overrides: FakeHostOverrides = {}): FakeHost {
       onRouted: fn => listen(routedListeners, fn),
     },
     servers: {
-      list: () => [{ key: "local", isLocal: true, current: true }],
+      list: () => serversList,
       onChanged: fn => listen(serverListeners, fn),
     },
     server: {
@@ -247,6 +251,10 @@ export function createFakeHost(overrides: FakeHostOverrides = {}): FakeHost {
       routed(s) {
         routedSession = s
         for (const fn of routedListeners) fn()
+      },
+      servers(list) {
+        if (list !== undefined) serversList = list
+        for (const fn of [...serverListeners]) fn()
       },
       event(e) {
         const normalized = {

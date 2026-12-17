@@ -4,6 +4,7 @@ import { createSessionState } from "./adapters/desktop-session.ts"
 import { createDesktopAdapter } from "./adapters/desktop.ts"
 import { startClient, type ClientMemory } from "./client.ts"
 import { configurationNotice, feedbackRevision, pluginVersion, type Notice, type Reply, type Status } from "./feedback.ts"
+import { registerSetupGUI } from "./setup-gui.ts"
 
 const statusDialogID = "prediction-status"
 const statusDialogTitle = "Prediction status and preview"
@@ -25,6 +26,13 @@ export type DesktopPluginRegister = {
     id: string
     title: string
     render(data: Record<string, unknown>): unknown
+  }): void
+  page(spec: {
+    id: string
+    title: string
+    icon: string
+    entries: { id: string; title: string; description?: string; keywords?: string }[]
+    render(view: { Memo(key: string, version: string, build: () => unknown): unknown }, props: { target?: string }): unknown
   }): void
 }
 
@@ -192,6 +200,16 @@ export function startDesktopPlugin(
     client.invalidate(eventSuppress ? { suppressAutomatic: true } : undefined)
   })
 
+  const stopSetup = registerSetupGUI(
+    host,
+    register,
+    () => sessionState.target(),
+    () => {
+      if (!disposed) void client.status()
+    },
+    sessionState.onInvalidate,
+  )
+
   register.dialog({
     id: statusDialogID,
     title: statusDialogTitle,
@@ -274,6 +292,7 @@ export function startDesktopPlugin(
     dispose() {
       if (disposed) return
       disposed = true
+      stopSetup()
       stopInvalidate()
       client.dispose()
       sessionState.dispose()

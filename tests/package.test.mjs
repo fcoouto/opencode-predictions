@@ -167,6 +167,7 @@ test("init.js registers the five commands through a stub WindowContext", async (
 
   const addedCommands = []
   const addedDialogs = []
+  const addedSettingsPages = []
   const memories = new Map()
   const disposingSignal = makeSignal("Disposing")
 
@@ -265,6 +266,9 @@ test("init.js registers the five commands through a stub WindowContext", async (
     AddDialog(spec) {
       addedDialogs.push(spec)
     },
+    AddSettingsPage(spec) {
+      addedSettingsPages.push(spec)
+    },
     Disposing: disposingSignal,
   })
 
@@ -274,8 +278,14 @@ test("init.js registers the five commands through a stub WindowContext", async (
       addedCommands.map(command => command.id).sort(),
       ["accept", "request", "request-shortcut", "setup", "status"],
     )
-    assert.equal(addedDialogs.length, 1)
-    assert.equal(addedDialogs[0].id, "prediction-status")
+    assert.deepEqual(
+      addedDialogs.map(dialog => dialog.id).sort(),
+      ["prediction-status", "predictions-pattern"],
+    )
+    assert.deepEqual(
+      addedSettingsPages.map(page => page.id),
+      ["predictions"],
+    )
   } finally {
     for (const fn of [...disposingSignal.__listeners]) fn("reload")
   }
@@ -314,7 +324,7 @@ test("packed setup surface: selected-server Save, no local bridge, writer only i
     for (const specifier of specifiers(source)) assert.equal(builtin.has(specifier) || specifier.startsWith("node:"), false, `${file} runs in the window and must not import ${specifier}`)
     for (const local of specifiers(source).filter(name => name.startsWith("."))) pending.push(resolve(dirname(file), local))
   }
-  for (const file of ["src/gui.ts"]) assert.ok(seen.has(file) || seen.has(resolve(file)), `${file} is part of the window graph`)
+  for (const file of ["src/gui.ts", "src/setup-gui.ts", "src/setup-gui-api.ts", "src/setup.ts"]) assert.ok(seen.has(file) || seen.has(resolve(file)), `${file} is part of the window graph`)
   assert.equal(seen.has(resolve("src/preferences-store.ts")), false, "the window never owns the preference writer")
   assert.match(tui, /predictions\.setup/, "the CLI setup command ships")
 })

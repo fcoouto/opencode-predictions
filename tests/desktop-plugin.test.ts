@@ -109,6 +109,7 @@ type DialogSpec = {
 function createHarness(overrides: FakeHostOverrides = {}) {
   const commands = new Map<string, CommandSpec>()
   const dialogs = new Map<string, DialogSpec>()
+  const pages = new Map<string, any>()
   const openedDialogs: { id: string; data: Record<string, unknown> }[] = []
   const openedSettings: string[] = []
   const dismissedToasts: number[] = []
@@ -152,12 +153,16 @@ function createHarness(overrides: FakeHostOverrides = {}) {
       dialog: spec => {
         dialogs.set(spec.id, spec)
       },
+      page: spec => {
+        pages.set(spec.id, spec)
+      },
     })
 
   return {
     host,
     commands,
     dialogs,
+    pages,
     openedDialogs,
     openedSettings,
     dismissedToasts,
