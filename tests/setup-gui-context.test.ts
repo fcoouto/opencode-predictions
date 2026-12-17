@@ -512,6 +512,20 @@ test("workspace containment is not fooled by prefixes or dot segments", async ()
     { name: "Windows trailing backslash in dir c:\\w\\", platform: "windows", directory: "c:\\w\\", absolute: "C:\\W\\sub\\x.md", expectedOpen: true },
     { name: "Windows sibling prefix c:\\w vs C:\\W2\\x.md", platform: "windows", directory: "c:\\w", absolute: "C:\\W2\\x.md", expectedOpen: false },
     { name: "Windows dot-dot escape C:\\W\\..\\x.md", platform: "windows", directory: "c:\\w", absolute: "C:\\W\\..\\x.md", expectedOpen: false },
+    { name: "Windows bare slash root: dir /w gets no Open", platform: "windows", directory: "/w", absolute: "/w/x.md", expectedOpen: false },
+    { name: "Windows bare slash root: dir / gets no Open", platform: "windows", directory: "/", absolute: "/x.md", expectedOpen: false },
+    { name: "Windows bare backslash root: dir \\ gets no Open", platform: "windows", directory: "\\", absolute: "\\\\x.md", expectedOpen: false },
+    { name: "Windows drive file under bare-root dir gets no Open", platform: "windows", directory: "/", absolute: "C:\\W\\x.md", expectedOpen: false },
+    { name: "Kelvin sign K in a directory name is not ASCII k", platform: "windows", directory: "c:\\\u212Ae", absolute: "C:\\ke\\x.md", expectedOpen: false },
+    { name: "ASCII case folding still matches c:\\ke vs C:\\KE", platform: "windows", directory: "c:\\ke", absolute: "C:\\KE\\x.md", expectedOpen: true },
+    { name: "UNC file inside the share", platform: "windows", directory: "\\\\server\\share\\proj", absolute: "\\\\server\\share\\proj\\x.md", expectedOpen: true },
+    { name: "UNC share root directory contains its files", platform: "windows", directory: "\\\\server\\share", absolute: "\\\\server\\share\\x.md", expectedOpen: true },
+    { name: "UNC case-insensitive server and share", platform: "windows", directory: "\\\\SERVER\\Share\\proj", absolute: "\\\\server\\share\\PROJ\\x.md", expectedOpen: true },
+    { name: "UNC trailing backslash on directory", platform: "windows", directory: "\\\\server\\share\\proj\\", absolute: "\\\\server\\share\\proj\\x.md", expectedOpen: true },
+    { name: "UNC other share on the same server", platform: "windows", directory: "\\\\server\\share\\proj", absolute: "\\\\server\\share2\\proj\\x.md", expectedOpen: false },
+    { name: "UNC sibling prefix proj2", platform: "windows", directory: "\\\\server\\share\\proj", absolute: "\\\\server\\share\\proj2\\x.md", expectedOpen: false },
+    { name: "UNC dot-dot escape out of the share", platform: "windows", directory: "\\\\server\\share\\proj", absolute: "\\\\server\\share\\proj\\..\\..\\x.md", expectedOpen: false },
+    { name: "UNC file on a drive-letter directory", platform: "windows", directory: "c:\\w", absolute: "\\\\server\\share\\w\\x.md", expectedOpen: false },
   ]
 
   for (const item of cases) {
@@ -588,7 +602,8 @@ test("an unusable file shows its reason with an icon", async () => {
   const cases = [
     { state: "too_large" as const, bytes: 9310, copy: "Too large: 9,310 of 8,192 bytes", reveal: true, open: true },
     { state: "invalid" as const, bytes: 50, copy: "Not UTF-8 text", reveal: true, open: true },
-    { state: "unreadable" as const, bytes: undefined, copy: "Cannot be read", reveal: true, open: true },
+    // Not a regular file (the server reports symlinks this way): Show stays, Open never does.
+    { state: "unreadable" as const, bytes: undefined, copy: "Cannot be read", reveal: true, open: false },
     { state: "missing" as const, bytes: undefined, copy: "Missing", reveal: false, open: false },
   ]
   for (const item of cases) {
@@ -773,6 +788,106 @@ test("a failed open or reveal explains it", async () => {
     assert.deepEqual(collectAlerts(hReveal.contextRow()), [])
   } finally {
     hReveal.dispose()
+  }
+})
+
+test("a throwing reveal or openPath explains it as a failed open", async () => {
+  const throws = () => {
+    throw new Error("denied by the system")
+  }
+  const hOpen = createContextHarness({
+    directory: "/project",
+    context: { set: true, path: "notes/context.md", absolute: "/project/notes/context.md", managed: false, state: "ok", bytes: 100 },
+    openPathResult: throws,
+  })
+  try {
+    await hOpen.openAdvanced()
+    findButton(hOpen.contextRow(), "Open file")!.props.onPress()
+    assert.ok(collectAlerts(hOpen.contextRow()).includes(contextFileText.openFailed))
+  } finally {
+    hOpen.dispose()
+  }
+
+  const hReveal = createContextHarness({ context: okConfigFile, revealResult: throws })
+  try {
+    await hReveal.openAdvanced()
+    findButton(hReveal.contextRow(), "Show in Finder")!.props.onPress()
+    assert.ok(collectAlerts(hReveal.contextRow()).includes(contextFileText.openFailed))
+  } finally {
+    hReveal.dispose()
+  }
+})
+
+test("staging buttons return focus to the context file row", async () => {
+  const rowID = "predictions-advanced-context-file"
+  const cases: { name: string; context: ContextReply; button: string }[] = [
+    { name: "not set", context: { set: false }, button: "Use a context file" },
+    { name: "set and ok", context: okConfigFile, button: "Stop using" },
+    {
+      name: "managed file missing",
+      context: { set: true, path: "~/.config/opencode/predictions-context.md", absolute: "/Users/tester/.config/opencode/predictions-context.md", managed: true, state: "missing" },
+      button: "Create it again",
+    },
+    {
+      name: "hand-set file missing",
+      context: { set: true, path: "~/notes/context.md", absolute: "/Users/tester/notes/context.md", managed: false, state: "missing" },
+      button: "Use predictions-context.md instead",
+    },
+  ]
+  for (const item of cases) {
+    const h = createContextHarness({ context: item.context })
+    try {
+      await h.openAdvanced()
+      assert.equal(findButton(h.contextRow(), item.button)!.props.focusReturn, rowID, `${item.name}: ${item.button}`)
+    } finally {
+      h.dispose()
+    }
+  }
+
+  const hStaged = createContextHarness({ context: { set: false } })
+  try {
+    await hStaged.openAdvanced()
+    findButton(hStaged.contextRow(), "Use a context file")!.props.onPress()
+    assert.equal(findButton(hStaged.contextRow(), "Undo")!.props.focusReturn, rowID, "staged: Undo")
+  } finally {
+    hStaged.dispose()
+  }
+})
+
+test("remote server with a managed file shows no Open or Show", async () => {
+  const h = createContextHarness({ remote: true, context: okConfigFile })
+  try {
+    await h.openAdvanced()
+    const row = h.contextRow()
+    assert.equal(findButton(row, "Open file"), undefined)
+    assert.equal(findAllButtons(row).some(b => /^Show in /.test(b.props.text)), false)
+    assert.ok(findButton(row, "Stop using"))
+  } finally {
+    h.dispose()
+  }
+})
+
+test("a press handler checks the action again before it runs", async () => {
+  const h = createContextHarness({
+    directory: "/project",
+    context: { set: true, path: "notes/context.md", absolute: "/project/notes/context.md", managed: false, state: "ok", bytes: 100 },
+  })
+  try {
+    await h.openAdvanced()
+    const openPress = findButton(h.contextRow(), "Open file")!.props.onPress
+    const showPress = findButton(h.contextRow(), "Show in Finder")!.props.onPress
+
+    // The file is gone: the buttons from the last render are stale and their presses must do nothing.
+    h.setContext({ set: true, path: "notes/context.md", absolute: "/project/notes/context.md", managed: false, state: "missing" })
+    findButton(h.contextRow(), "Check again")!.props.onPress()
+    await waitUntil(() => collectRowTexts(h.contextRow()).join("\n").includes("Missing"), "missing status shown")
+
+    openPress()
+    showPress()
+    assert.deepEqual(h.openedPaths, [])
+    assert.deepEqual(h.reveals, [])
+  } finally {
+    h.dispose()
   }
 })
 

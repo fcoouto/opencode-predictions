@@ -8,48 +8,52 @@ type SetContextStatus = Extract<ContextFileStatus, { set: true }>
 const rowID = "predictions-advanced-context-file"
 const openFailedByEditor = new WeakMap<SetupEditor, boolean>()
 
+// Lowercases A-Z only. toLowerCase() also folds other letters: U+212A KELVIN SIGN becomes "k".
+const asciiLower = (text: string) => text.replace(/[A-Z]/g, letter => letter.toLowerCase())
+
+// Resolves "." and ".." and returns the root and the joined path. A POSIX path starts with "/". On Windows only a
+// drive root (C:/) or a UNC root (//server/share/) is accepted; a bare "/" or "\" root returns undefined.
 function normalizePath(raw: string, windows: boolean): { root: string; path: string } | undefined {
   if (!raw) return undefined
-  const drive = /^[A-Za-z]:[\\/]/.test(raw)
-  const unc = /^\\\\[^\\]+[\\/][^\\/]+/.test(raw) || (windows && /^\/\/[^/]+\/[^/]+/.test(raw))
-  const slash = windows || drive || unc ? raw.replace(/\\/g, "/") : raw
-
   let root: string
   let rest: string
-  if (drive) {
-    root = `${slash[0].toLowerCase()}:/`
-    rest = slash.slice(3)
-  } else if (unc) {
-    const match = /^\/\/([^/]+)\/([^/]+)/.exec(slash)
-    if (!match) return undefined
-    root = `//${match[1].toLowerCase()}/${match[2].toLowerCase()}/`
-    rest = slash.slice(match[0].length)
-  } else if (slash.startsWith("/")) {
-    root = "/"
-    rest = slash.slice(1)
+  if (windows) {
+    const slash = raw.replace(/\\/g, "/")
+    const drive = /^([A-Za-z]):\/(.*)$/.exec(slash)
+    const unc = /^\/\/([^/]+)\/([^/]+)(?:\/(.*))?$/.exec(slash)
+    if (drive) {
+      root = `${asciiLower(drive[1])}:/`
+      rest = drive[2]
+    } else if (unc && ![unc[1], unc[2]].some(part => part === "." || part === "..")) {
+      root = asciiLower(`//${unc[1]}/${unc[2]}/`)
+      rest = unc[3] ?? ""
+    } else {
+      return undefined
+    }
   } else {
-    return undefined
+    if (!raw.startsWith("/")) return undefined
+    root = "/"
+    rest = raw.slice(1)
   }
 
   const stack: string[] = []
   for (const seg of rest.split("/")) {
     if (!seg || seg === ".") continue
     if (seg === "..") {
-      if (stack.length > 0) stack.pop()
+      stack.pop()
       continue
     }
     stack.push(seg)
   }
 
   const joined = root + stack.join("/")
-  return { root, path: windows || drive || unc ? joined.toLowerCase() : joined }
+  return { root, path: windows ? asciiLower(joined) : joined }
 }
 
+// True only when filePath is a file strictly inside directory. Both must be absolute on this platform.
 function isInsideWorkspace(filePath: string, directory: string | undefined, platform: string): boolean {
-  if (!directory) return false
+  if (!directory || /[\\/]$/.test(filePath)) return false
   const windows = platform === "windows"
-  const winPath = windows || /^[A-Za-z]:[\\/]/.test(filePath) || filePath.startsWith("\\\\")
-  if (filePath.endsWith("/") || (winPath && filePath.endsWith("\\"))) return false
   const dir = normalizePath(directory, windows)
   const file = normalizePath(filePath, windows)
   if (!dir || !file || dir.root !== file.root) return false
@@ -57,12 +61,17 @@ function isInsideWorkspace(filePath: string, directory: string | undefined, plat
   return file.path.startsWith(prefix) && file.path.length > prefix.length
 }
 
-/** Builds the Advanced -> Context file settings row for the Predictions Settings page. */
-export function contextFileRow(ctx: SetupPageContext): unknown {
-  const ui = ctx.host.ui
-  const value = ctx.state()
-  const editor = ctx.editor()
+type ContextAccess = {
+  view: ContextView
+  status: SetContextStatus | undefined
+  target: SetContextStatus | undefined
+  revealable: boolean
+  openable: boolean
+}
 
+// What the row may do right now. Render reads it for the buttons; each press reads it again before it acts.
+function contextAccess(ctx: SetupPageContext): ContextAccess {
+  const value = ctx.state()
   const view: ContextView =
     !value || value.contextLoading || value.context === undefined
       ? "checking"
@@ -71,26 +80,36 @@ export function contextFileRow(ctx: SetupPageContext): unknown {
         : value.context.set
           ? "set"
           : "unset"
+  const status = typeof value?.context === "object" && value.context.set ? value.context : undefined
+  // Show and Open need a real absolute path on this computer.
+  const target =
+    status && status.state !== "missing" && /^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(status.absolute) ? status : undefined
+  const revealable = view === "set" && !!ctx.pinned()?.local && !!target
+  // Open hands the file to the system's default handler, which can run a program. It is offered only for the
+  // server's own file or a text file inside the active workspace.
+  // "unreadable" means the server found something that is not a regular file, symlinks included. Opening it would let
+  // the OS follow the link past the workspace and text-extension rules, so it gets Show only.
+  const openable =
+    revealable &&
+    target !== undefined &&
+    target.state !== "unreadable" &&
+    isInsideWorkspace(target.absolute, ctx.pinned()?.directory, ctx.host.system.platform) &&
+    (target.managed || /\.(?:md|markdown|txt)$/i.test(target.absolute))
+  return { view, status, target, revealable, openable }
+}
 
-  const status: SetContextStatus | undefined =
-    typeof value?.context === "object" && value.context.set ? value.context : undefined
+/** Builds the Advanced -> Context file settings row for the Predictions Settings page. */
+export function contextFileRow(ctx: SetupPageContext): unknown {
+  const ui = ctx.host.ui
+  const value = ctx.state()
+  const editor = ctx.editor()
+  const { view, status, revealable, openable } = contextAccess(ctx)
+
   const staged = value?.contextChange
   const stagedCopy =
     staged === "managed" ? contextFileText.staged : staged === "none" ? contextFileText.stagedOff : undefined
   const missing = status?.state === "missing"
   const contextLocked = ctx.locked() || !!value?.contextLoading
-  const local = !!ctx.pinned()?.local
-
-  const target =
-    status && status.state !== "missing" && /^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(status.absolute)
-      ? status
-      : undefined
-  const revealable = view === "set" && local && !!target
-  const openable =
-    revealable &&
-    !!target &&
-    isInsideWorkspace(target.absolute, ctx.pinned()?.directory, ctx.host.system.platform) &&
-    (target.managed || /\.(?:md|markdown|txt)$/i.test(target.absolute))
 
   const pathLine = status
     ? status.state === "ok" && status.bytes !== undefined && !staged
@@ -122,8 +141,11 @@ export function contextFileRow(ctx: SetupPageContext): unknown {
   }
 
   const openContextFile = (show: boolean) => {
+    // Checked again at press time: the status may have changed since this row rendered.
+    const now = contextAccess(ctx)
     const activeEditor = ctx.editor()
-    if (!target || !activeEditor || !(show ? revealable : openable)) return
+    const target = now.target
+    if (!target || !activeEditor || !(show ? now.revealable : now.openable)) return
     let opened = false
     try {
       opened = Boolean(show ? ctx.host.system.reveal(target.absolute) : ctx.host.system.openPath(target.absolute))
