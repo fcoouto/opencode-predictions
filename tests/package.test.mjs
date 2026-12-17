@@ -83,7 +83,7 @@ test("desktop part is a Psychoscript manifest with one CommonJS file", async () 
   }
 
   const init = await readFile("dist/gui/init.js", "utf8")
-  for (const forbidden of ["TextEncoder", "performance.now", "new URL(", "randomUUID", "structuredClone", "queueMicrotask", "node:", "createService", "buildPrompt", "appendGitHubContext", "Rpc.define"]) {
+  for (const forbidden of ["TextEncoder", "performance.now", "new URL(", "randomUUID", "structuredClone", "queueMicrotask", "node:", "createService", "buildPrompt", "appendGitHubContext", "Rpc.define", "Proxy", "Reflect", "WeakRef", "FinalizationRegistry", "Intl."]) {
     assert.equal(init.includes(forbidden), false, `dist/gui/init.js must not contain ${forbidden}`)
   }
   const shared = {
@@ -122,6 +122,12 @@ test("init.js registers the five commands through a stub WindowContext", async (
   }
   const mod = { exports: {} }
   runInNewContext(init, {
+    // Psychoscript has none of these globals; hide them so the bundle can't depend on them.
+    Proxy: undefined,
+    Reflect: undefined,
+    WeakRef: undefined,
+    FinalizationRegistry: undefined,
+    Intl: undefined,
     module: mod,
     exports: mod.exports,
     console,

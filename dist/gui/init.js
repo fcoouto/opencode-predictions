@@ -3351,17 +3351,11 @@ function createHost(ctx) {
   const { Composer, Sessions, Servers, Server, Dialog, Menu, Toast, Layout, Commands, System, App, Store } = ctx.services;
   const editors = /* @__PURE__ */ new WeakMap();
   const rawUi = require("@opencode/ui");
-  const ui = new Proxy(rawUi, {
-    get(target, prop, receiver) {
-      if (prop === "field") {
-        return (props) => {
-          const rawEditor = props && typeof props === "object" && "editor" in props && props.editor && typeof props.editor === "object" ? editors.get(props.editor) : void 0;
-          return target.field(rawEditor ? { ...props, editor: rawEditor } : props);
-        };
-      }
-      return Reflect.get(target, prop, receiver);
-    }
-  });
+  const ui = Object.create(rawUi);
+  ui.field = (props) => {
+    const rawEditor = props && typeof props === "object" && "editor" in props && props.editor && typeof props.editor === "object" ? editors.get(props.editor) : void 0;
+    return rawUi.field(rawEditor ? { ...props, editor: rawEditor } : props);
+  };
   return {
     composer: {
       active: () => Composer.Active(),
