@@ -493,7 +493,7 @@ function createController(io) {
       transient = void 0;
       timer = void 0;
       paint();
-    }, 1500);
+    }, 5e3);
     paint();
   };
   return {

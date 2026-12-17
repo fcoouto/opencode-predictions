@@ -44,7 +44,7 @@ export function createController(io: ControllerIO) {
     if (!current.key) return
     clearTransient()
     transient = { key: current.key, message: "No alternatives available." }
-    timer = setTimeout(() => { transient = undefined; timer = undefined; paint() }, 1500)
+    timer = setTimeout(() => { transient = undefined; timer = undefined; paint() }, 5000)
     paint()
   }
   return {

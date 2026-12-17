@@ -213,7 +213,7 @@ test("duplicate settings invalidation permits one explicit fresh prediction with
       assert.equal(reasons.at(-1), "escalation_refreshed")
       assert.equal(message?.message, "No alternatives available.")
       assert.deepEqual(generated, ["a", "b"])
-      t.mock.timers.tick(1500)
+      t.mock.timers.tick(5000)
       assert.equal(ghost, "Fresh B.")
     }
     assert.equal(paintedAfterReload.includes("Original A."), false)
