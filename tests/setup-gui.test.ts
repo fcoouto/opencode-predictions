@@ -8,6 +8,10 @@ import { createFakeHost, type FakeHostOverrides } from "./desktop-fake-host.ts"
 
 const waitMs = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 
+async function flushMicrotasks(rounds = 32) {
+  for (let i = 0; i < rounds; i++) await Promise.resolve()
+}
+
 async function waitUntil(predicate: () => boolean, label: string, timeoutMs = 2500) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
@@ -705,20 +709,44 @@ test("read-only configurations explain why, disable every control and never offe
   }
 })
 
-test("a read-only first load retries once on its own", async () => {
+test("a read-only first load retries once on its own", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
   const h = createSetupHarness({ readOnlyReads: 1 })
   try {
-    await h.idle()
+    await flushMicrotasks()
     assert.ok(findRow(h.render(), "predictions-readonly"))
     assert.equal(h.reads, 1)
 
-    await waitUntil(() => {
-      const tree = h.render()
-      return !findRow(tree, "predictions-readonly") && findSwitch(tree, "Enable Predictions")?.props.disabled === false
-    }, "read-only auto-retry succeeded", 4000)
+    t.mock.timers.tick(2500)
+    await flushMicrotasks()
+    const tree = h.render()
+    assert.equal(findRow(tree, "predictions-readonly"), undefined)
+    assert.equal(findSwitch(tree, "Enable Predictions")?.props.disabled, false)
     assert.equal(h.reads, 2)
   } finally {
     h.dispose()
+  }
+
+  const persistent = createSetupHarness({ writable: false })
+  try {
+    await flushMicrotasks()
+    assert.ok(findRow(persistent.render(), "predictions-readonly"))
+    assert.equal(persistent.reads, 1)
+
+    t.mock.timers.tick(2500)
+    await flushMicrotasks()
+    assert.ok(findRow(persistent.render(), "predictions-readonly"))
+    assert.equal(persistent.reads, 2)
+
+    // Persistently read-only configs stop at exactly two reads.
+    t.mock.timers.tick(2500)
+    await flushMicrotasks()
+    persistent.render()
+    t.mock.timers.tick(2500)
+    await flushMicrotasks()
+    assert.equal(persistent.reads, 2)
+  } finally {
+    persistent.dispose()
   }
 })
 
@@ -816,12 +844,42 @@ test("a location-only change on the same server re-pins a clean draft silently",
     await waitUntil(() => h.reads > readsBefore, "clean draft re-pinned and reloaded")
     assert.equal(findRow(h.render(), "predictions-switch"), undefined)
     assert.equal(h.confirms.length, 0)
+    assert.equal(
+      h.host.calls.rpc.filter(c => c.method === "settingsV2").at(-1)?.options?.directory,
+      "/other-project",
+    )
 
+    // Dirty draft stays on the old pin and re-pins silently after Discard.
     findSwitch(h.render(), "Enable Predictions")!.props.onChange({ kind: "change", checked: false })
+    const readsBeforeDirty = h.reads
     h.switchDirectory("/third-project")
     await waitMs(50)
+    assert.equal(h.reads, readsBeforeDirty)
     assert.equal(findRow(h.render(), "predictions-switch"), undefined)
     assert.equal(findSwitch(h.render(), "Enable Predictions")!.props.checked, false)
+
+    findButton(h.render(), "Discard changes")!.props.onPress()
+    await waitUntil(() => h.reads > readsBeforeDirty, "re-pinned after discard")
+    assert.equal(
+      h.host.calls.rpc.filter(c => c.method === "settingsV2").at(-1)?.options?.directory,
+      "/third-project",
+    )
+    assert.equal(findSwitch(h.render(), "Enable Predictions")!.props.checked, true)
+
+    // Dirty draft stays on the old pin, saves to that pin, and re-pins silently after Save.
+    findSwitch(h.render(), "Enable Predictions")!.props.onChange({ kind: "change", checked: false })
+    const readsBeforeSave = h.reads
+    h.switchDirectory("/fourth-project")
+    await waitMs(50)
+    assert.equal(h.reads, readsBeforeSave)
+
+    await findButton(h.render(), "Save changes")!.props.onPress()
+    await waitUntil(() => h.saves.length === 1 && h.reads > readsBeforeSave, "saved to old pin and re-pinned")
+    assert.equal(h.saves[0].directory, "/third-project")
+    assert.equal(
+      h.host.calls.rpc.filter(c => c.method === "settingsV2").at(-1)?.options?.directory,
+      "/fourth-project",
+    )
   } finally {
     h.dispose()
   }
@@ -909,15 +967,370 @@ test("renders are memoized by the editor version", async () => {
 test("empty server list while servers load retries when servers arrive", async () => {
   const h = createSetupHarness({ servers: [] })
   try {
-    await waitUntil(() => !!findRow(h.render(), "predictions-error"), "initial load rejected without server")
+    await waitUntil(
+      () => !!findRow(h.render(), "predictions-unavailable") && !findRow(h.render(), "predictions-loading"),
+      "not-connected state shown while server list is empty",
+    )
     assert.equal(h.reads, 0, "setup API rejected before calling settingsV2")
+    const emptyTree = h.render()
+    assert.equal(findRow(emptyTree, "predictions-error"), undefined)
+    assert.equal(collectTexts(emptyTree).some(t => /update the Predictions plugin/i.test(t)), false)
 
     h.host.emit.servers([{ key: "local", isLocal: true, current: true }])
     await h.idle()
     assert.equal(h.reads, 1)
     const tree = h.render()
+    assert.equal(findRow(tree, "predictions-unavailable"), undefined)
     assert.equal(findRow(tree, "predictions-error"), undefined)
     assert.ok(collectTexts(tree).some(t => /User prediction preferences on this computer\./.test(t)))
+  } finally {
+    h.dispose()
+  }
+})
+
+test("error row uses alert role and explains plugin mismatch when server is listed", async () => {
+  const h = createSetupHarness({
+    overrides: {
+      server: {
+        async rpc(rpcID, method, input, options) {
+          h.host.calls.rpc.push({ rpcID, method, input, ...(options !== undefined ? { options } : {}) })
+          if (method === "contextFileStatus") return rpcOk({ set: false })
+          return { ok: false, status: 500, text: "boom", error: "boom" }
+        },
+      },
+    },
+  })
+  try {
+    await waitUntil(() => !!findRow(h.render(), "predictions-error"), "error row rendered")
+    const row = findRow(h.render(), "predictions-error")!
+    assert.equal(row.props.role, "alert")
+    assert.match(row.props.description, /update the Predictions plugin on both this client and the server/i)
+  } finally {
+    h.dispose()
+  }
+})
+
+test("switching server aborts if target changes while confirmation is open", async () => {
+  let resolveConfirm!: (value: boolean) => void
+  const h = createSetupHarness({
+    overrides: {
+      dialogs: {
+        confirm: async spec => {
+          h.confirms.push(spec)
+          return await new Promise<boolean>(resolve => {
+            resolveConfirm = resolve
+          })
+        },
+      },
+    },
+  })
+  try {
+    await h.idle()
+    findSwitch(h.render(), "Enable Predictions")!.props.onChange({ kind: "change", checked: false })
+    h.switchTarget("remote-host", "/remote-dir")
+
+    const switchBtn = findButton(findRow(h.render(), "predictions-switch")!, "Switch server")!
+    const pendingPress = switchBtn.props.onPress()
+    assert.equal(h.confirms.length, 1)
+
+    // Routed session switches back to local before the user answers the dialog.
+    h.switchTarget("local", "/project")
+    resolveConfirm(true)
+    await pendingPress
+
+    assert.equal(h.reads, 1, "must not dispose and re-open after target changed back")
+    assert.equal(findSwitch(h.render(), "Enable Predictions")!.props.checked, false)
+  } finally {
+    h.dispose()
+  }
+})
+
+function createPluginSetupHarness(options: { pendingSave?: boolean } = {}) {
+  const defaults = {
+    enabled: true,
+    automatic: true,
+    debug: false,
+    includeGithubPRContext: false,
+    escalation: "manual" as const,
+    timeoutMs: 30000,
+    contextTurns: 3,
+  }
+  const snapshot: SetupSnapshot = {
+    revision: "r1",
+    source: "/server/predictions.json",
+    scope: "global",
+    writable: true,
+    fields: { automatic: false },
+    overrides: { automatic: false },
+    origins: Object.fromEntries(settingKeys.map(k => [k, k === "automatic" ? "preferences" : "default"])) as SetupSnapshot["origins"],
+    activeRevision: "r1",
+    effective: { ...defaults, automatic: false },
+    catalog: [],
+    issues: [],
+    serviceVersion: "v1",
+  }
+
+  let reads = 0
+  let saves = 0
+  let revisionSeq = 1
+  let resolvePendingSave: ((res: HostResponse) => void) | undefined
+  const openedSettings: string[] = []
+  const commands = new Map<string, any>()
+  const pages = new Map<string, any>()
+
+  const host = createFakeHost({
+    layout: {
+      openSettings: page => {
+        openedSettings.push(page)
+      },
+    },
+    server: {
+      async rpc(rpcID, method, input, rpcOptions) {
+        host.calls.rpc.push({ rpcID, method, input, ...(rpcOptions !== undefined ? { options: rpcOptions } : {}) })
+        if (method === "settingsV2") {
+          reads += 1
+          return rpcOk(structuredClone(snapshot))
+        }
+        if (method === "saveSettings") {
+          saves += 1
+          const saveInput = input as SaveInput
+          const applySave = () => {
+            snapshot.fields = { ...snapshot.fields, ...saveInput.fields }
+            snapshot.overrides = { ...snapshot.overrides, ...saveInput.fields }
+            snapshot.revision = `r-save-${++revisionSeq}`
+            snapshot.activeRevision = snapshot.revision
+            snapshot.effective = { ...defaults, ...snapshot.fields } as SetupSnapshot["effective"]
+            return rpcOk({ kind: "saved", revision: snapshot.revision, serviceVersion: snapshot.serviceVersion })
+          }
+          if (options.pendingSave) {
+            return await new Promise<HostResponse>(resolve => {
+              resolvePendingSave = res => resolve(res)
+            }).then(res => {
+              if (res.ok) applySave()
+              return res
+            })
+          }
+          return applySave()
+        }
+        if (method === "contextFileStatus") return rpcOk({ set: false })
+        if (method === "status") {
+          return rpcOk({ enabled: true, automatic: false, debug: false, timeoutMs: 30000, contextTurns: 3, version: "one", warnings: [] })
+        }
+        return { ok: false, status: 0, text: "", error: `Unmocked RPC: ${method}` }
+      },
+    },
+  })
+  host.respond.request(/^\/api\/location$/, okJson({ directory: "/default-dir" }))
+  host.emit.routed({
+    id: "ses_1",
+    serverId: "local",
+    directory: "/default-dir",
+    status: "idle",
+    version: 1,
+    messagesVersion: 1,
+  })
+
+  const plugin = startDesktopPlugin(host, {
+    command: spec => commands.set(spec.id, spec),
+    dialog: () => {},
+    page: spec => pages.set(spec.id, spec),
+  })
+
+  const memo = makeMemoView()
+  const render = (targetProp?: string) =>
+    pages.get("predictions").render(memo.view, targetProp !== undefined ? { target: targetProp } : {})
+
+  return {
+    host,
+    snapshot,
+    commands,
+    openedSettings,
+    render,
+    get reads() {
+      return reads
+    },
+    get saves() {
+      return saves
+    },
+    resolveSaveSuccess() {
+      assert.ok(resolvePendingSave, "pending save exists")
+      const resolve = resolvePendingSave
+      resolvePendingSave = undefined
+      resolve(rpcOk({ kind: "saved", revision: `r-save-${revisionSeq + 1}`, serviceVersion: snapshot.serviceVersion }))
+    },
+    dispose: () => plugin.dispose(),
+  }
+}
+
+test("config.updated and plugin.updated reload a clean draft via onInvalidate", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+  const h = createPluginSetupHarness()
+  try {
+    await flushMicrotasks()
+    assert.equal(h.reads, 1)
+    assert.equal(findSwitch(h.render(), "Predict After Replies")!.props.checked, false)
+
+    h.snapshot.fields.automatic = true
+    h.snapshot.revision = "r2"
+    h.host.emit.event({ type: "config.updated", serverId: "local" })
+    await flushMicrotasks()
+    assert.equal(h.reads, 2)
+    assert.equal(findSwitch(h.render(), "Predict After Replies")!.props.checked, true)
+
+    h.snapshot.fields.automatic = false
+    h.snapshot.revision = "r3"
+    h.host.emit.event({ type: "plugin.updated", serverId: "local" })
+    await flushMicrotasks()
+    assert.equal(h.reads, 3)
+    assert.equal(findSwitch(h.render(), "Predict After Replies")!.props.checked, false)
+
+    // Saving does not get wiped by its own config.updated / plugin.updated events.
+    findSwitch(h.render(), "Predict After Replies")!.props.onChange({ kind: "change", checked: true })
+    await findButton(h.render(), "Save changes")!.props.onPress()
+    await flushMicrotasks()
+    assert.equal(h.saves, 1)
+    assert.equal(h.reads, 4, "save() performs 1 readback")
+    assert.match(String(findNode(h.render(), n => n.kind === "text" && (n.children[0] as any)?.role === "status")?.props), /Saved\. The new settings are active/)
+
+    h.host.emit.event({ type: "config.updated", serverId: "local" })
+    h.host.emit.event({ type: "plugin.updated", serverId: "local" })
+    await flushMicrotasks()
+    assert.equal(h.reads, 4)
+    assert.match(String(findNode(h.render(), n => n.kind === "text" && (n.children[0] as any)?.role === "status")?.props), /Saved\. The new settings are active/)
+  } finally {
+    h.dispose()
+  }
+})
+
+test("opencode-predictions.setup command reloads a clean draft on visit", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+  const h = createPluginSetupHarness()
+  try {
+    await flushMicrotasks()
+    assert.equal(h.reads, 1)
+    assert.equal(findSwitch(h.render(), "Predict After Replies")!.props.checked, false)
+
+    h.snapshot.fields.automatic = true
+    h.snapshot.revision = "r2"
+    h.commands.get("setup")!.run()
+    assert.deepEqual(h.openedSettings, ["predictions"])
+    await flushMicrotasks()
+    assert.equal(h.reads, 2)
+    assert.equal(findSwitch(h.render(), "Predict After Replies")!.props.checked, true)
+
+    // Setup command right after own save does not wipe lastSave.
+    findSwitch(h.render(), "Predict After Replies")!.props.onChange({ kind: "change", checked: false })
+    await findButton(h.render(), "Save changes")!.props.onPress()
+    await flushMicrotasks()
+    assert.equal(h.reads, 3)
+    h.commands.get("setup")!.run()
+    await flushMicrotasks()
+    assert.equal(h.reads, 3)
+    assert.match(String(findNode(h.render(), n => n.kind === "text" && (n.children[0] as any)?.role === "status")?.props), /Saved\. The new settings are active/)
+  } finally {
+    h.dispose()
+  }
+})
+
+test("render resuming after a 5s gap reloads a clean draft once per gap", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+  const h = createPluginSetupHarness()
+  try {
+    await flushMicrotasks()
+    assert.equal(h.reads, 1)
+    assert.equal(findSwitch(h.render(), "Predict After Replies")!.props.checked, false)
+
+    // Sub-5s gap does not reload.
+    t.mock.timers.tick(4999)
+    h.render()
+    t.mock.timers.tick(0)
+    await flushMicrotasks()
+    assert.equal(h.reads, 1)
+
+    // Resuming after >= 5s schedules a single reload outside render.
+    h.snapshot.fields.automatic = true
+    h.snapshot.revision = "r2"
+    t.mock.timers.tick(5000)
+    h.render()
+    h.render()
+    h.render()
+    assert.equal(h.reads, 1, "render itself does not synchronously start the load")
+
+    t.mock.timers.tick(0)
+    await flushMicrotasks()
+    assert.equal(h.reads, 2)
+    assert.equal(findSwitch(h.render(), "Predict After Replies")!.props.checked, true)
+  } finally {
+    h.dispose()
+  }
+})
+
+test("a dirty or saving draft is never reloaded by an event or a visit", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+  const h = createPluginSetupHarness({ pendingSave: true })
+  try {
+    await flushMicrotasks()
+    assert.equal(h.reads, 1)
+
+    // Dirty draft ignores events, setup command, and 5s+ render gaps.
+    findSwitch(h.render(), "Predict After Replies")!.props.onChange({ kind: "change", checked: true })
+    h.snapshot.fields.automatic = false
+    h.host.emit.event({ type: "config.updated", serverId: "local" })
+    h.host.emit.event({ type: "plugin.updated", serverId: "local" })
+    h.commands.get("setup")!.run()
+    t.mock.timers.tick(5000)
+    h.render()
+    t.mock.timers.tick(0)
+    await flushMicrotasks()
+    assert.equal(h.reads, 1)
+    assert.equal(findSwitch(h.render(), "Predict After Replies")!.props.checked, true)
+
+    // Saving draft ignores events, setup command, and 5s+ render gaps.
+    const savePromise = findButton(h.render(), "Save changes")!.props.onPress()
+    await flushMicrotasks()
+    assert.equal(findButton(h.render(), "Saving…")?.props.disabled, true)
+
+    h.host.emit.event({ type: "config.updated", serverId: "local" })
+    h.host.emit.event({ type: "plugin.updated", serverId: "local" })
+    h.commands.get("setup")!.run()
+    t.mock.timers.tick(5000)
+    h.render()
+    t.mock.timers.tick(0)
+    await flushMicrotasks()
+    assert.equal(h.reads, 1)
+
+    h.resolveSaveSuccess()
+    await savePromise
+    await flushMicrotasks()
+    // save() itself performs 1 readback (reads === 2); no event/visit reload happened.
+    assert.equal(h.reads, 2)
+    assert.match(String(findNode(h.render(), n => n.kind === "text" && (n.children[0] as any)?.role === "status")?.props), /Saved\. The new settings are active/)
+
+    // Immediate event right after own save does not wipe lastSave.
+    h.host.emit.event({ type: "config.updated", serverId: "local" })
+    await flushMicrotasks()
+    assert.equal(h.reads, 2)
+    assert.match(String(findNode(h.render(), n => n.kind === "text" && (n.children[0] as any)?.role === "status")?.props), /Saved\. The new settings are active/)
+  } finally {
+    h.dispose()
+  }
+})
+
+test("rendering every frame never reloads", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+  const h = createPluginSetupHarness()
+  try {
+    await flushMicrotasks()
+    assert.equal(h.reads, 1)
+
+    // 400 frames at 16ms = 6.4s total elapsed, but no gap >= 5s.
+    for (let i = 0; i < 400; i++) {
+      t.mock.timers.tick(16)
+      h.render()
+    }
+    t.mock.timers.tick(0)
+    await flushMicrotasks()
+    assert.equal(h.reads, 1)
   } finally {
     h.dispose()
   }

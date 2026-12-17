@@ -1,4 +1,4 @@
-import type { DesktopHost } from "./adapters/desktop-host.ts"
+import type { DesktopHost, Off } from "./adapters/desktop-host.ts"
 import { callRpc, onProgress } from "./adapters/desktop-rpc.ts"
 import { createSessionState } from "./adapters/desktop-session.ts"
 import { createDesktopAdapter } from "./adapters/desktop.ts"
@@ -95,6 +95,17 @@ export function startDesktopPlugin(
     },
   ]
 
+  const visitListeners = new Set<() => void>()
+  const onSetupVisit = (fn: () => void): Off => {
+    visitListeners.add(fn)
+    return () => visitListeners.delete(fn)
+  }
+  const openPredictionsSettings = () => {
+    if (disposed) return
+    for (const fn of [...visitListeners]) fn()
+    host.layout.openSettings("predictions")
+  }
+
   const clearNotice = () => {
     errorToast?.dismiss()
     errorToast = undefined
@@ -172,7 +183,7 @@ export function startDesktopPlugin(
           ? {
               actions: [
                 configurationNotice(notice)
-                  ? { label: "Open Predictions Setup", run: () => host.layout.openSettings("predictions") }
+                  ? { label: "Open Predictions Setup", run: openPredictionsSettings }
                   : { label: "Open prediction status", run: () => { void client.status() } },
               ],
             }
@@ -208,6 +219,7 @@ export function startDesktopPlugin(
       if (!disposed) void client.status()
     },
     sessionState.onInvalidate,
+    onSetupVisit,
   )
 
   register.dialog({
@@ -230,7 +242,7 @@ export function startDesktopPlugin(
             variant: "neutral",
             onPress: () => {
               host.dialogs.close()
-              host.layout.openSettings("predictions")
+              openPredictionsSettings()
             },
           }),
           ui.button({
@@ -283,9 +295,7 @@ export function startDesktopPlugin(
     title: "Predictions Setup",
     group: "Predictions",
     keywords: "settings configure models",
-    run: () => {
-      if (!disposed) host.layout.openSettings("predictions")
-    },
+    run: openPredictionsSettings,
   })
 
   return {
@@ -293,6 +303,7 @@ export function startDesktopPlugin(
       if (disposed) return
       disposed = true
       stopSetup()
+      visitListeners.clear()
       stopInvalidate()
       client.dispose()
       sessionState.dispose()

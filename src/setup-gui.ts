@@ -3,7 +3,6 @@ import { defaultTimeoutMs } from "./options.ts"
 import {
   blocksSave,
   createSetupEditor,
-  settingKeys,
   type SettingKey,
   type SetupEditor,
   type SetupState,
@@ -33,6 +32,10 @@ const escalationOptions = [
 ]
 
 const turnOptions = ["1", "2", "3", "4", "5"].map(value => ({ value, label: value }))
+const readOnlyRetryMs = 2500
+const renderGapReloadMs = 5000
+const saveReloadCooldownMs = 2000
+const visitDedupeMs = 1000
 
 export type SetupTarget = { server: string; directory: string; local: boolean }
 
@@ -84,12 +87,17 @@ export function registerSetupGUI(
   target: () => SetupTarget | undefined,
   openStatus: () => void,
   onInvalidate?: (fn: () => void) => Off,
+  onVisit?: (fn: () => void) => Off,
 ): () => void {
   let disposed = false
   let advanced = false
   let lastTargetProp: string | undefined
   let lastTargetSignature = ""
   let syncingTimeout = false
+  let lastRenderAt: number | undefined
+  let lastLoadAt: number | undefined
+  let lastSaveAt: number | undefined
+  let gapReloadTimer: ReturnType<typeof setTimeout> | undefined
   let pinned: { key: string; target: SetupTarget; editor: SetupEditor; failedWithoutServer: boolean } | undefined
 
   const signal = host.signal()
@@ -101,6 +109,14 @@ export function registerSetupGUI(
       if (!disposed) run()
     }, delay)
     timers.add(timer)
+    return timer
+  }
+
+  const clearGapReload = () => {
+    if (!gapReloadTimer) return
+    clearTimeout(gapReloadTimer)
+    timers.delete(gapReloadTimer)
+    gapReloadTimer = undefined
   }
 
   const refresh = () => {
@@ -129,21 +145,31 @@ export function registerSetupGUI(
 
   const loadEditor = (editor: SetupEditor, initial = false) => {
     if (disposed || pinned?.editor !== editor) return
+    clearGapReload()
+    lastLoadAt = Date.now()
     const entry = pinned
     entry.failedWithoutServer = !serverListed(entry.target.server)
     void editor.load().then(() => {
       if (disposed || pinned?.editor !== editor) return
       const s = editor.state()
-      if (s.snapshot) entry.failedWithoutServer = false
+      if (!s.error && s.snapshot) entry.failedWithoutServer = false
       else if (s.error && !serverListed(entry.target.server)) entry.failedWithoutServer = true
       if (!s.dirty) syncTimeoutFromState()
       // The Desktop main bridge can still be starting on first open; one quiet retry avoids a stuck read-only view.
       if (initial && s.snapshot && !s.snapshot.writable) {
         later(() => {
           if (pinned?.editor === editor && !editor.state().dirty) void loadEditor(editor)
-        }, 2500)
+        }, readOnlyRetryMs)
       }
     })
+  }
+
+  const refreshCleanDraft = () => {
+    if (disposed || !pinned) return
+    const s = pinned.editor.state()
+    if (s.dirty || !s.snapshot || s.loading || s.saving) return
+    if (lastSaveAt !== undefined && Date.now() - lastSaveAt < saveReloadCooldownMs) return
+    loadEditor(pinned.editor)
   }
 
   const onEditorChanged = () => {
@@ -158,9 +184,11 @@ export function registerSetupGUI(
   }
 
   const open = (value: SetupTarget) => {
+    if (disposed) return
     const editor = createSetupEditor(createGUISetupAPI(host, { server: value.server, directory: value.directory }), onEditorChanged)
     pinned = { key: targetKey(value), target: value, editor, failedWithoutServer: false }
     lastTargetSignature = `${value.server}\u0000${value.directory}\u0000${value.local}`
+    lastSaveAt = undefined
     setTimeoutField(String(defaultTimeoutMs))
     loadEditor(editor, true)
   }
@@ -186,7 +214,6 @@ export function registerSetupGUI(
       if (
         fromServers &&
         pinned.failedWithoutServer &&
-        !pinned.editor.state().snapshot &&
         !pinned.editor.state().loading &&
         serverListed(pinned.target.server)
       ) {
@@ -194,6 +221,7 @@ export function registerSetupGUI(
         loadEditor(pinned.editor)
         return
       }
+      if (fromServers) changed = true
     }
     const nextSignature = next ? `${next.server}\u0000${next.directory}\u0000${next.local}` : ""
     if (nextSignature !== lastTargetSignature) {
@@ -241,7 +269,16 @@ export function registerSetupGUI(
     }),
     host.sessions.onRouted(() => syncTarget(false)),
     host.servers.onChanged(() => syncTarget(true)),
-    ...(onInvalidate ? [onInvalidate(() => syncTarget(false))] : []),
+    ...(onInvalidate
+      ? [
+          onInvalidate(() => {
+            const prevPinned = pinned
+            syncTarget(false)
+            if (pinned === prevPinned) refreshCleanDraft()
+          }),
+        ]
+      : []),
+    ...(onVisit ? [onVisit(refreshCleanDraft)] : []),
   ]
 
   syncTarget(false)
@@ -266,8 +303,22 @@ export function registerSetupGUI(
         if (props.target?.startsWith("predictions-advanced")) advanced = true
       }
 
+      const now = Date.now()
+      const resumedAfterGap =
+        lastRenderAt !== undefined &&
+        now - lastRenderAt >= renderGapReloadMs &&
+        (lastLoadAt === undefined || now - lastLoadAt >= visitDedupeMs)
+      lastRenderAt = now
+      if (resumedAfterGap && !gapReloadTimer) {
+        gapReloadTimer = later(() => {
+          gapReloadTimer = undefined
+          refreshCleanDraft()
+        }, 0)
+      }
+
       const nextTarget = target()
-      const memoVersion = `${signal.version()}:${advanced ? 1 : 0}:${pinned?.key ?? ""}:${nextTarget ? `${nextTarget.server}:${nextTarget.directory}:${nextTarget.local}` : ""}`
+      const listed = pinned ? serverListed(pinned.target.server) : true
+      const memoVersion = `${signal.version()}:${advanced ? 1 : 0}:${pinned?.key ?? ""}:${listed ? 1 : 0}:${nextTarget ? `${nextTarget.server}:${nextTarget.directory}:${nextTarget.local}` : ""}`
 
       return view.Memo("predictions-settings-page", memoVersion, () => {
         const ui = host.ui
@@ -313,18 +364,20 @@ export function registerSetupGUI(
                   disabled: !!currentState?.saving,
                   onPress: async () => {
                     const next = switching()
-                    if (!next) return
-                    if (
-                      state()?.dirty &&
-                      !(await host.dialogs.confirm({
+                    if (!next || !pinned) return
+                    const pinnedKey = pinned.key
+                    if (state()?.dirty) {
+                      const confirmed = await host.dialogs.confirm({
                         title: "Discard unsaved prediction settings?",
-                        body: `Your changes apply to ${serverLabel(pinned!.target)} and will be discarded.`,
+                        body: `Your changes apply to ${serverLabel(pinned.target)} and will be discarded.`,
                         confirmLabel: "Discard and switch",
                         destructive: true,
-                      }))
-                    ) {
-                      return
+                      })
+                      if (!confirmed || disposed) return
+                      const latest = switching()
+                      if (!latest || pinned?.key !== pinnedKey || targetKey(latest) !== targetKey(next)) return
                     }
+                    if (disposed) return
                     pinned?.editor.dispose()
                     open(next)
                   },
@@ -334,7 +387,12 @@ export function registerSetupGUI(
           )
         }
 
-        if (!pinned || (!currentState?.snapshot && !currentState?.loading && !currentState?.error)) {
+        const missingServerError =
+          !!pinned &&
+          !!currentState?.error &&
+          (pinned.failedWithoutServer || !serverListed(pinned.target.server))
+
+        if (!pinned || (!currentState?.snapshot && !currentState?.loading && (!currentState?.error || missingServerError))) {
           children.push(
             ui.settingsList({}, [
               ui.settingsRow({
@@ -354,12 +412,13 @@ export function registerSetupGUI(
           )
         }
 
-        if (currentState?.error) {
+        if (currentState?.error && !missingServerError) {
           children.push(
             ui.settingsList({}, [
               ui.settingsRow(
                 {
                   id: "predictions-error",
+                  role: "alert",
                   title: "Settings are unavailable",
                   description: saveMessage(currentState),
                 },
@@ -627,7 +686,12 @@ export function registerSetupGUI(
                     variant: "contrast",
                     disabled: isReadOnly || !currentState.dirty || !!currentState.saving || blocksSave(currentState.issues),
                     onPress: async () => {
-                      await current()?.save()
+                      const ed = current()
+                      if (!ed) return
+                      const result = await ed.save()
+                      if (pinned?.editor === ed && (result.kind === "saved" || result.kind === "saved_not_active")) {
+                        lastSaveAt = Date.now()
+                      }
                       if (!disposed && !state()?.dirty) syncTimeoutFromState()
                     },
                   }),
@@ -649,6 +713,7 @@ export function registerSetupGUI(
   return () => {
     if (disposed) return
     disposed = true
+    gapReloadTimer = undefined
     for (const off of offs) off()
     for (const timer of timers) clearTimeout(timer)
     timers.clear()
@@ -656,5 +721,3 @@ export function registerSetupGUI(
     pinned = undefined
   }
 }
-
-export type { SettingKey }
