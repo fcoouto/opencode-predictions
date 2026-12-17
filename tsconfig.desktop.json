@@ -1,0 +1,14 @@
+{
+  "extends": "./node_modules/opencode-gui-types/gui-experimental/tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "strict": true,
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true
+  },
+  "files": [
+    "./node_modules/opencode-gui-types/gui-experimental/opencode.d.ts",
+    "src/gui.ts"
+  ],
+  "include": []
+}

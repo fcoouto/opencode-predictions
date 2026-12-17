@@ -32,6 +32,7 @@ export default Plugin.define({
     const client = startClient({
       memory: ctx.storage?.memory("prediction-lifecycle", { initial: { mounted: false, suppressed: [] as string[] } }),
       scope: () => { const value = location(); return value ? JSON.stringify(value) : undefined },
+      randomID: () => crypto.randomUUID(),
       state: () => {
         const value = session()
         if (!value || value.parentID || ctx.data.session.status(value.id) !== "idle" || value.outcome === "interrupted") return

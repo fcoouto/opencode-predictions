@@ -63,6 +63,42 @@ test("setup editor stages changed keys, discards locally, and never saves unchan
   editor.dispose()
 })
 
+// Psychoscript has no structuredClone, so the editor must work with the global removed.
+async function withoutStructuredClone(run: () => Promise<void>) {
+  const original = globalThis.structuredClone
+  Reflect.set(globalThis, "structuredClone", undefined)
+  try { await run() } finally { Reflect.set(globalThis, "structuredClone", original) }
+}
+
+test("setup editor works without structuredClone", async () => {
+  const f = editorFixture()
+  const api: SetupAPI = { ...f.api, read: async () => JSON.parse(JSON.stringify(f.snapshot)) }
+  await withoutStructuredClone(async () => {
+    const editor = createSetupEditor(api, () => {})
+    try {
+      await editor.load()
+      editor.change({ enabled: false })
+      assert.equal(editor.state().fields.enabled, false)
+      assert.equal(editor.state().snapshot?.fields.enabled, undefined)
+      assert.equal(f.snapshot.fields.enabled, undefined)
+    } finally { editor.dispose() }
+  })
+})
+
+test("setup clone keeps keys set to undefined", async () => {
+  const f = editorFixture()
+  const api: SetupAPI = { ...f.api, read: async () => JSON.parse(JSON.stringify(f.snapshot)) }
+  await withoutStructuredClone(async () => {
+    const editor = createSetupEditor(api, () => {})
+    try {
+      await editor.load()
+      editor.change({ models: undefined })
+      assert.equal(Object.hasOwn(editor.state().fields, "models"), true)
+      assert.equal(editor.state().fields.models, undefined)
+    } finally { editor.dispose() }
+  })
+})
+
 function preferenceEditorFixture(overrides: SettingsInput = {}) {
   const resolved = resolvePreferences(overrides), parsed = parseOptions(resolved.rawOptions)
   assert.ok(parsed.ok)

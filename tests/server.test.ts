@@ -744,7 +744,7 @@ test("an evicted client cannot turn stale-token recovery into a fresh paid gener
   f.api.session = async id => ({ id, time: { idle: 2 }, location: { directory: "/project" } })
   f.api.generate = async model => { f.attempted.push(model.id); return '{"prompt":"Original."}' }
   const client = startClient({
-    scope: () => "/project", state: () => ({ key: "one", ...f.request, eligible: true, draft: "" }),
+    scope: () => "/project", randomID: () => crypto.randomUUID(), state: () => ({ key: "one", ...f.request, eligible: true, draft: "" }),
     status: async signal => ({ ...await f.service.inspect(signal), automatic: false }),
     predict: (state, requestID, signal, _notice, manual, escalation) => f.service.predict({ sessionID: state.sessionID, completion: state.completion, requestID, manual, escalation }, signal),
     paint: text => !!text, insert: () => true, focus() {}, show() {}, openStatus() {},
@@ -766,7 +766,7 @@ test("typing after abstention cannot restart an evicted server cycle", async () 
   const tokens: (string | undefined)[] = []
   const reasons: (string | undefined)[] = []
   const client = startClient({
-    scope: () => "/project", state: () => ({ key: "one", ...f.request, eligible: true, draft }),
+    scope: () => "/project", randomID: () => crypto.randomUUID(), state: () => ({ key: "one", ...f.request, eligible: true, draft }),
     status: async signal => ({ ...await f.service.inspect(signal), automatic: false }),
     predict: async (state, requestID, signal, _notice, manual, escalation) => {
       tokens.push(escalation)

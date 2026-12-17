@@ -1,18 +1,20 @@
-import { Command, SettingsPage } from "@opencode/plugin/gui"
-import type { Plugin as GUIPlugin } from "@opencode/plugin/gui"
-import { Index, Show, createComponent, createRenderEffect, createSignal, untrack } from "solid-js"
-import { insert } from "solid-js/web"
-import { createGUISetupAPI } from "./setup-gui-api.ts"
-import { setupText, contextFileIssue, contextFileText } from "./setup-copy.ts"
-import { blocksSave, createSetupEditor, parseSelector, readGroups, validateSettings, type SetupEditor, type SetupSnapshot } from "./setup.ts"
+import type { DesktopHost, Off } from "./adapters/desktop-host.ts"
+import type { SessionInvalidateReason } from "./adapters/desktop-session.ts"
 import { defaultTimeoutMs } from "./options.ts"
-
-type GUIContext = Parameters<GUIPlugin.Setup>[0]
-type UiMenuEntry = Parameters<GUIContext["ui"]["Menu"]>[0]["items"][number]
-type Target = { serverID: string; label: string; location: { directory: string } }
-type CatalogModel = SetupSnapshot["catalog"][number]
+import {
+  blocksSave,
+  createSetupEditor,
+  type SettingKey,
+  type SetupEditor,
+  type SetupState,
+} from "./setup.ts"
+import { setupText } from "./setup-copy.ts"
+import { contextFileRow } from "./setup-gui-context.ts"
+import { createGUISetupAPI } from "./setup-gui-api.ts"
+import { cancelModelPreview, modelSections, patternDialog, press, syncModelPreview } from "./setup-gui-models.ts"
 
 export { setupText }
+
 export const setupEntries = [
   { id: "predictions-enabled", title: "Enable Predictions", description: "Turn next-prompt predictions on or off", keywords: "enabled switch" },
   { id: "predictions-automatic", title: "Predict After Replies", description: "Predict automatically after each reply", keywords: "automatic after replies" },
@@ -23,516 +25,707 @@ export const setupEntries = [
   { id: "predictions-advanced-github", title: "Include GitHub PR context", description: "Send linked pull request metadata to prediction providers", keywords: "github pull request pr private" },
   { id: "predictions-advanced-debug", title: "Debug notices", description: "Show safe progress and failure notices", keywords: "debug notices" },
 ]
+
 const escalationOptions = [
   { value: "off", label: "Off" },
   { value: "manual", label: "Manually" },
   { value: "automatic", label: "Automatically once after no suggestion" },
 ]
+
 const turnOptions = ["1", "2", "3", "4", "5"].map(value => ({ value, label: value }))
+const readOnlyRetryMs = 2500
+const renderGapReloadMs = 5000
+const saveReloadCooldownMs = 2000
+const visitDedupeMs = 1000
 
-// Reactive text node: Solid renders a text node anywhere JSX.Element is accepted.
-function text(read: () => string | undefined): Text {
-  const node = document.createTextNode("")
-  createRenderEffect(() => { node.data = read() ?? "" })
-  return node
-}
-const when = (condition: () => boolean, children: () => any, fallback?: () => any) => {
-  const props: any = { get when() { return condition() }, get children() { return children() } }
-  // Defined lazily: object spread would call the getter immediately.
-  if (fallback) Object.defineProperty(props, "fallback", { get: fallback, enumerable: true })
-  return createComponent(Show as any, props)
+export type SetupTarget = { server: string; directory: string; local: boolean }
+
+export type SetupPageContext = {
+  host: DesktopHost
+  editor(): SetupEditor | undefined
+  state(): SetupState | undefined
+  locked(): boolean
+  readOnly(): boolean
+  pinned(): SetupTarget | undefined
+  refresh(): void
+  openPattern(data: Record<string, unknown>): void
 }
 
-export function registerSetupGUI(ctx: GUIContext, openStatus: () => Promise<void>): () => void {
-  const [version, bump] = createSignal(0)
-  const [advanced, setAdvanced] = createSignal(false)
-  const [timeoutText, setTimeoutText] = createSignal<string | undefined>()
-  let pinned: { key: string; target: Target; editor: SetupEditor } | undefined
-  let previewTimer: ReturnType<typeof setTimeout> | undefined
-  const timers = new Set<ReturnType<typeof setTimeout>>()
-  const later = (run: () => void, delay: number) => { const timer = setTimeout(() => { timers.delete(timer); if (!disposed) run() }, delay); timers.add(timer) }
+export type SetupRegister = {
+  page(spec: {
+    id: string
+    title: string
+    icon: string
+    entries: { id: string; title: string; description?: string; keywords?: string }[]
+    render(view: { Memo(key: string, version: string, build: () => unknown): unknown }, props: { target?: string }): unknown
+  }): void
+  dialog(spec: {
+    id: string
+    title: string
+    render(data: Record<string, unknown>): unknown
+  }): void
+}
+
+const serverLabel = (value: SetupTarget) => (value.local ? "this computer" : value.server)
+const targetKey = (value: SetupTarget) => JSON.stringify([value.server, value.directory])
+
+function saveMessage(value: Readonly<SetupState> | undefined): string | undefined {
+  if (!value) return undefined
+  if (value.error) return `${value.error} If this persists, update the Predictions plugin on both this client and the server.`
+  const result = value.lastSave
+  // Say why Save is off, next to Save, whichever section the problem is in.
+  if (!result) return value.issues.find(issue => issue.severity === "error")?.message
+  if (result.kind === "saved") return "Saved. The new settings are active."
+  if (result.kind === "saved_not_active") return "Saved on disk, but activation is not verified. Reopen settings to check the active values."
+  if (result.kind === "invalid") return result.issues.find(issue => issue.field === "contextFile")?.message ?? "Fix the highlighted settings before saving."
+  return result.message
+}
+
+/** Registers the Predictions Settings page and pattern dialog against a host-independent DesktopHost. */
+export function registerSetupGUI(
+  host: DesktopHost,
+  register: SetupRegister,
+  target: () => SetupTarget | undefined,
+  openStatus: () => void,
+  onInvalidate?: (fn: (reason?: SessionInvalidateReason) => void) => Off,
+  onVisit?: (fn: () => void) => Off,
+): () => void {
   let disposed = false
+  let advanced = false
+  let lastTargetProp: string | undefined
+  let lastTargetSignature = ""
+  let syncingTimeout = false
+  let lastRenderAt: number | undefined
+  let lastLoadAt: number | undefined
+  let lastSaveAt: number | undefined
+  let gapReloadTimer: ReturnType<typeof setTimeout> | undefined
+  let pinned: { key: string; target: SetupTarget; editor: SetupEditor; failedWithoutServer: boolean } | undefined
 
-  const target = (): Target | undefined => {
-    const session = ctx.sessions.current()
-    // Host locations can be empty while they load; an empty directory is not a target.
-    if (session?.location?.directory && session.server.connected) return { serverID: session.server.id, label: session.server.builtin ? "this computer" : session.server.id, location: { directory: session.location.directory } }
-    const server = ctx.servers.get("sidecar")
-    const location = server?.connected ? server.data.location.default() : undefined
-    return server && location?.directory ? { serverID: "sidecar", label: "this computer", location: { directory: location.directory } } : undefined
+  const signal = host.signal()
+  const timeoutEditor = host.editor(String(defaultTimeoutMs))
+  const timers = new Set<ReturnType<typeof setTimeout>>()
+  const later = (run: () => void, delay: number) => {
+    const timer = setTimeout(() => {
+      timers.delete(timer)
+      if (!disposed) run()
+    }, delay)
+    timers.add(timer)
+    return timer
   }
-  const key = (value: Target) => JSON.stringify([value.serverID, value.location.directory])
-  const refresh = () => { if (!disposed) bump(count => count + 1) }
-  const open = (value: Target) => {
-    const editor = createSetupEditor(createGUISetupAPI(ctx, { serverID: value.serverID, location: value.location }), refresh)
-    pinned = { key: key(value), target: value, editor }
-    setTimeoutText(undefined)
-    // The Desktop main bridge can still be starting on first open; one quiet retry avoids a stuck read-only view.
+
+  const clearGapReload = () => {
+    if (!gapReloadTimer) return
+    clearTimeout(gapReloadTimer)
+    timers.delete(gapReloadTimer)
+    gapReloadTimer = undefined
+  }
+
+  const refresh = () => {
+    if (!disposed) signal.fire()
+  }
+
+  const serverListed = (server: string) => host.servers.list().some(item => item.key === server)
+
+  const setTimeoutField = (next: string) => {
+    if (timeoutEditor.text() === next) return
+    syncingTimeout = true
+    try {
+      timeoutEditor.set(next)
+    } finally {
+      syncingTimeout = false
+    }
+    refresh()
+  }
+
+  const syncTimeoutFromState = () => {
+    const value = pinned?.editor.state()
+    if (!value) return
+    const next = String(value.fields.timeoutMs ?? defaultTimeoutMs)
+    setTimeoutField(next)
+  }
+
+  const loadEditor = (editor: SetupEditor, initial = false) => {
+    if (disposed || pinned?.editor !== editor) return
+    clearGapReload()
+    lastLoadAt = Date.now()
+    const entry = pinned
+    entry.failedWithoutServer = !serverListed(entry.target.server)
     void editor.load().then(() => {
-      const snapshot = editor.state().snapshot
-      if (snapshot && !snapshot.writable) later(() => { if (pinned?.editor === editor && !editor.state().dirty) void editor.load() }, 2500)
+      if (disposed || pinned?.editor !== editor) return
+      const s = editor.state()
+      if (!s.error && s.snapshot) entry.failedWithoutServer = false
+      else if (s.error && !serverListed(entry.target.server)) entry.failedWithoutServer = true
+      if (!s.dirty) syncTimeoutFromState()
+      // The Desktop main bridge can still be starting on first open; one quiet retry avoids a stuck read-only view.
+      if (initial && s.snapshot && !s.snapshot.writable) {
+        later(() => {
+          if (pinned?.editor === editor && !editor.state().dirty) void loadEditor(editor)
+        }, readOnlyRetryMs)
+      }
     })
   }
-  const current = () => { version(); return pinned?.editor }
-  const state = () => { version(); return pinned?.editor.state() }
-  // A new editor is created only when nothing is pinned or the pinned draft is clean; a dirty draft waits for explicit confirmation.
-  const ensure = () => {
+
+  const refreshCleanDraft = () => {
+    if (disposed || !pinned) return
+    const s = pinned.editor.state()
+    if (s.dirty || !s.snapshot || s.loading || s.saving) return
+    if (lastSaveAt !== undefined && Date.now() - lastSaveAt < saveReloadCooldownMs) return
+    loadEditor(pinned.editor)
+  }
+
+  const onEditorChanged = () => {
+    if (disposed) return
     const next = target()
-    if (!next) return
-    if (!pinned) open(next)
-    else if (pinned.key !== key(next) && !pinned.editor.state().dirty && !pinned.editor.state().saving) { pinned.editor.dispose(); open(next) }
+    if (next && pinned && pinned.key !== targetKey(next) && !pinned.editor.state().dirty && !pinned.editor.state().saving) {
+      pinned.editor.dispose()
+      open(next)
+      return
+    }
+    syncModelPreview(pageCtx)
+    signal.fire()
   }
-  // Settings are global per server: only a different server needs confirmation. A new location on the same server re-pins a clean draft silently.
-  const switching = () => { version(); const next = target(); return !!pinned && !!next && pinned.target.serverID !== next.serverID ? next : undefined }
 
-  const fields = () => state()?.fields ?? {}
-  const flag = (name: "enabled" | "automatic" | "includeGithubPRContext" | "debug", fallback: boolean) => typeof fields()[name] === "boolean" ? fields()[name] as boolean : fallback
-  const readOnly = () => { const value = state(); return !value?.snapshot || !value.snapshot.writable }
-  const locked = () => readOnly() || !!state()?.saving || !!state()?.loading
-  const groups = (): string[][] => { try { return readGroups(fields()) ?? [] } catch { return [] } }
-  const edit = (patch: Record<string, unknown>) => { try { current()?.change(patch) } catch { /* invalid values are surfaced by draft validation */ } }
-  const schedulePreview = () => {
-    clearTimeout(previewTimer)
-    previewTimer = setTimeout(() => { if (!disposed) void pinned?.editor.preview() }, 300)
+  const open = (value: SetupTarget) => {
+    if (disposed) return
+    const editor = createSetupEditor(createGUISetupAPI(host, { server: value.server, directory: value.directory }), onEditorChanged)
+    pinned = { key: targetKey(value), target: value, editor, failedWithoutServer: false }
+    lastTargetSignature = `${value.server}\u0000${value.directory}\u0000${value.local}`
+    lastSaveAt = undefined
+    setTimeoutField(String(defaultTimeoutMs))
+    loadEditor(editor, true)
   }
-  const setGroups = (value: string[][]) => { current()?.setGroups(value.filter(group => group.length)); schedulePreview() }
-  // Preview is metadata-only. Any edit, discard, save or reload clears it, so ask again whenever groups exist and nothing is pending.
-  createRenderEffect(() => {
+
+  const syncTarget = (fromServers = false) => {
+    if (disposed) return
+    const next = target()
+    let changed = false
+    if (next) {
+      if (!pinned) {
+        open(next)
+        return
+      }
+      if (pinned.key !== targetKey(next) && !pinned.editor.state().dirty && !pinned.editor.state().saving) {
+        pinned.editor.dispose()
+        open(next)
+        return
+      }
+      if (pinned.key === targetKey(next) && pinned.target.local !== next.local) {
+        pinned.target = next
+        changed = true
+      }
+      const pinnedState = pinned.editor.state()
+      if (
+        fromServers &&
+        pinned.failedWithoutServer &&
+        !pinnedState.loading &&
+        serverListed(pinned.target.server)
+      ) {
+        pinned.failedWithoutServer = false
+        if (!pinnedState.snapshot && !pinnedState.dirty && !pinnedState.saving) {
+          loadEditor(pinned.editor)
+          return
+        }
+      }
+      if (fromServers) changed = true
+    }
+    const nextSignature = next ? `${next.server}\u0000${next.directory}\u0000${next.local}` : ""
+    if (nextSignature !== lastTargetSignature) {
+      lastTargetSignature = nextSignature
+      changed = true
+    }
+    if (changed) signal.fire()
+  }
+
+  const current = () => pinned?.editor
+  const state = () => pinned?.editor.state()
+  const readOnly = () => {
     const value = state()
-    if (value?.snapshot && groups().length && !value.preview && !value.previewing && !value.previewError && !value.loading && !value.saving) schedulePreview()
-  })
-  // Focus follows the moved row: the first named control that still exists and is enabled, else the first enabled control in the row.
-  // A host menu returns focus to its trigger when it closes, so the move is asserted once more after that.
-  const focusControl = (id: string, ...names: string[]) => {
-    const find = () => {
-      const controls = [...(document.querySelector(`[data-action="${id}"]`)?.querySelectorAll("button") ?? [])] as HTMLButtonElement[]
-      const named = (name: string) => controls.find(control => !control.disabled && (control.getAttribute("aria-label") === name || control.textContent?.trim() === name))
-      return names.map(named).find(Boolean) ?? controls.find(control => !control.disabled)
+    return !value?.snapshot || !value.snapshot.writable
+  }
+  const locked = () => readOnly() || !!state()?.saving || !!state()?.loading
+  const switching = () => {
+    const next = target()
+    return !!pinned && !!next && pinned.target.server !== next.server ? next : undefined
+  }
+  const edit = (patch: Partial<Record<SettingKey, unknown>>) => {
+    try {
+      current()?.change(patch)
+    } catch {
+      /* invalid values are surfaced by draft validation */
     }
-    queueMicrotask(() => find()?.focus())
-    later(() => { const active = document.activeElement; if (!active || active === document.body || active.getAttribute("aria-haspopup") === "menu") find()?.focus() }, 60)
-  }
-  const issuesFor = (group: number, entry?: number) => (state()?.issues ?? []).filter(issue => issue.field === "models" && issue.group === group && (entry === undefined ? issue.entry === undefined : issue.entry === entry))
-  const modelName = (selector: string) => {
-    const [base] = selector.split("#")
-    const model = state()?.snapshot?.catalog.find(item => item.providerID + "/" + item.id === base)
-    return model ? (model.name ?? model.id) : undefined
-  }
-  const selectorFor = (model: CatalogModel, variant: string | undefined) => model.providerID + "/" + model.id + (variant ? "#" + variant : "")
-
-  const ui = ctx.ui
-  const button = (label: () => string, onClick: () => void, options: { variant?: "neutral" | "contrast" | "ghost" | "danger"; disabled?: () => boolean; size?: "small" | "normal" } = {}) =>
-    createComponent(ui.Button, { get children() { return text(label) }, onClick, get variant() { return options.variant ?? "neutral" }, get size() { return options.size ?? "small" }, get disabled() { return options.disabled?.() ?? false } })
-  // Each child gets its own insertion point (marker null): without one, Solid treats every dynamic child as the element's only child and a swapped child leaves its old node behind.
-  const box = (...children: any[]) => { const element = document.createElement("div"); element.style.cssText = "display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end"; for (const child of children) if (child) insert(element, child, null); return element }
-  const actions = (...children: any[]) => { const element = box(...children); element.style.justifyContent = "flex-start"; return element }
-  const column = (...children: any[]) => { const element = document.createElement("div"); element.style.cssText = "display:flex;flex-direction:column;gap:8px"; for (const child of children) if (child) insert(element, child, null); return element }
-  const stack = (...children: any[]) => { const element = document.createElement("div"); element.style.cssText = "display:flex;flex-direction:column;gap:8px;max-height:60vh;overflow:auto"; for (const child of children) if (child) insert(element, child, null); return element }
-  const note = (read: () => string | undefined, role?: string) => {
-    const element = document.createElement("div")
-    if (role) element.setAttribute("role", role)
-    element.style.cssText = "white-space:pre-wrap;overflow-wrap:anywhere"
-    element.append(text(read))
-    return element
   }
 
-  // The host's own searchable pickers: the model, then its reasoning level when it has any. Dismissing either step changes nothing.
-  const pickModel = async (current?: string): Promise<string | undefined> => {
-    const catalog = state()?.snapshot?.catalog ?? []
-    if (!catalog.length) { await ctx.dialogs.alert({ title: "No models available", description: "This server lists no models. Add a model pattern instead, or connect a provider in OpenCode." }); return undefined }
-    const parsed = current === undefined ? undefined : parseSelector(current, catalog)
-    const was = parsed?.kind === "model" ? parsed : undefined
-    const model = await ctx.dialogs.select<CatalogModel>({
-      title: current === undefined ? "Add a model" : "Change model", placeholder: "Search by provider or model name", current: was?.model,
-      options: catalog.map(item => ({ title: item.name ?? item.id, description: item.providerID + "/" + item.id + (item.enabled ? "" : " — disabled"), group: item.providerID, value: item })),
-    })
-    if (!model || disposed) return undefined
-    if (!model.variants.length) return selectorFor(model, undefined)
-    // A level the model no longer offers falls back to highlighting the default.
-    const kept = model === was?.model && model.variants.some(item => item.id === was.variant) ? was.variant! : null
-    const variant = await ctx.dialogs.select<string | null>({
-      title: `Reasoning for ${model.name ?? model.id}`, current: kept,
-      options: [{ title: "Default reasoning", value: null }, ...model.variants.map(item => ({ title: item.id, value: item.id }))],
-    })
-    if (variant === undefined || disposed) return undefined
-    return selectorFor(model, variant ?? undefined)
-  }
-  // A picker or dialog can stay open while the page moves to another server; its result belongs only to the editor it was opened for.
-  const addTo = (editor: SetupEditor | undefined, destination: number | "new", selector: string) => {
-    if (!editor || pinned?.editor !== editor || locked()) return
-    const next = groups().map(group => [...group])
-    if (destination === "new" || !next[destination]) next.push([selector]); else next[destination].push(selector)
-    setGroups(next)
-  }
-  const addModel = async (destination: number | "new") => { const editor = current(); const selector = await pickModel(); if (selector) addTo(editor, destination, selector) }
-  // Adds a pattern, or edits one when `initial` is given. The pattern is checked as it is typed.
-  const patternDialog = (options: { initial?: string; onDone: (selector: string) => void }) => ctx.dialogs.open(dialog => {
-    const editing = options.initial !== undefined
-    const [value, setValue] = createSignal(options.initial ?? "")
-    const problem = () => { const text = value().trim(); if (!text) return undefined; return validateSettings({ models: [[text]] })[0]?.message }
-    const done = () => {
-      if (!value().trim() || problem()) return
-      options.onDone(value().trim()); dialog.close()
-    }
-    return createComponent(ui.Dialog, {
-      title: editing ? "Edit model pattern" : "Add a model pattern", description: "Use provider/model-pattern, such as provider/family-*, with an optional #variant. Patterns stay patterns and are matched against current models.",
-      get children() { return stack(createComponent(ui.TextInput, { get value() { return value() }, onInput: setValue, onSubmit: done, label: "Model pattern", placeholder: "provider/model-*", autofocus: true, get invalid() { return !!problem() } }), note(problem, "alert")) },
-      get footer() { return box(button(() => "Cancel", () => dialog.close()), button(() => editing ? "Save pattern" : "Add pattern", done, { variant: "contrast", disabled: () => !value().trim() || !!problem() })) },
-    })
-  })
-  // The draft can change while a picker is open; only replace the entry that was edited, where it still is.
-  const replaceAt = (editor: SetupEditor | undefined, group: number, entry: number, was: string, selector: string) => {
-    if (!editor || pinned?.editor !== editor || locked() || groups()[group]?.[entry] !== was) return
-    const next = groups().map(items => [...items]); next[group][entry] = selector
-    setGroups(next)
-    focusControl(`predictions-entry-${group}-${entry}`, editName(selector, group, entry))
-  }
-  // A catalog model reopens the pickers on its current choice; anything else, including a model that left the catalog, is edited as text.
-  const editEntry = async (group: number, entry: number) => {
-    const was = groups()[group]?.[entry]
-    const editor = current()
-    if (was === undefined || locked()) return
-    if (parseSelector(was, state()?.snapshot?.catalog ?? []).kind === "pattern") { patternDialog({ initial: was, onDone: selector => replaceAt(editor, group, entry, was, selector) }); return }
-    const selector = await pickModel(was)
-    if (selector) replaceAt(editor, group, entry, was, selector)
-  }
-  // Every row has an Edit button; its accessible name says which entry it edits while the visible text stays "Edit".
-  const editName = (selector: string, group: number, entry: number) => `Edit ${display(selector)}, group ${group + 1}, entry ${entry + 1}`
-  const editButton = (selector: () => string, group: number, entry: number) => {
-    const hidden = document.createElement("span")
-    hidden.style.cssText = "position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0"
-    hidden.append(text(() => editName(selector(), group, entry).slice("Edit".length)))
-    return createComponent(ui.Button, { get children() { return [text(() => "Edit"), hidden] }, onClick: () => void editEntry(group, entry), variant: "neutral", size: "small", get disabled() { return locked() } })
-  }
-  // The second line under an entry: its provider/id and reasoning level in words, or that it is a pattern.
-  const entryDetail = (selector: string) => {
-    const parsed = parseSelector(selector, state()?.snapshot?.catalog ?? [])
-    if (parsed.kind === "model") return parsed.model.providerID + "/" + parsed.model.id + (parsed.variant ? ` · Reasoning: ${parsed.variant}` : "")
-    return selector.includes("*") ? "Pattern" : undefined
+  const pageCtx: SetupPageContext = {
+    host,
+    editor: current,
+    state,
+    locked,
+    readOnly,
+    pinned: () => pinned?.target,
+    refresh,
+    openPattern: data => host.dialogs.open("predictions-pattern", data),
   }
 
-  const swap = <T,>(items: T[], from: number, to: number) => { const copy = [...items]; [copy[from], copy[to]] = [copy[to], copy[from]]; return copy }
-  const display = (selector: string) => modelName(selector) ?? selector
-  // A warning is an icon plus text, never colour alone.
-  const warnings = (read: () => string[]) => {
-    const element = document.createElement("div")
-    element.style.cssText = "display:flex;flex-direction:column;gap:4px;overflow-wrap:anywhere"
-    createRenderEffect(() => {
-      element.replaceChildren(...read().map(message => {
-        const line = document.createElement("div")
-        line.style.cssText = "display:flex;gap:6px;align-items:flex-start"
-        line.append(createComponent(ui.Icon, { name: "outline-hexagonal-warning", size: "small" }) as Node, Object.assign(document.createElement("span"), { textContent: message }))
-        return line
-      }))
-    })
-    return element
-  }
-  const groupTitle = (index: number) => `Group ${index + 1} — ${index === 0 ? "Tried first" : `If Group ${index} fails`}`
-  // A host may read a menu's label, items and disabled state once. Rebuild the menu whenever any of them changes instead of relying on reactivity.
-  const keyed = (key: () => string, build: () => any) => createComponent(Show as any, { get when() { return "k:" + key() }, keyed: true, // Show only calls `children` as a render function, and so re-runs it when the key changes, if it declares a parameter.
-    children: (_key: string) => untrack(build) })
-  const addMenu = (label: string, destination: () => number | "new", icon: "plus" = "plus", trigger: "button" | "icon" = "button") =>
-    keyed(() => String(locked()), () => createComponent(ui.Menu, {
-      label, icon, trigger, placement: "bottom-end", disabled: locked(),
-      items: [
-        { label: "Model…", icon: "models", onSelect: () => void addModel(destination()) },
-        { label: "Pattern… (for example provider/family-*)", icon: "code", onSelect: () => { const editor = current(); patternDialog({ onDone: selector => addTo(editor, destination(), selector) }) } },
-      ],
-    }))
-  const afterRemoval = (index: number, remaining: string[][]) => {
-    if (remaining.length === 0) focusControl("predictions-models", "Add a model")
-    else { const target = remaining[index] ? index : Math.max(0, index - 1); focusControl(`predictions-group-${target}`, `Group ${target + 1} actions`) }
-  }
-  const removeGroup = async (index: number) => {
-    const group = groups()[index]
-    if (!group || locked()) return
-    const text = group.join("\u0000")
-    if (group.length > 1 && !await ctx.dialogs.confirm({ title: `Remove Group ${index + 1}?`, description: `This removes ${group.length} models from the draft. Nothing changes until you save.`, confirm: "Remove group", danger: true })) return
-    // The draft can change while the question is open; only remove the group that was asked about.
-    if (locked() || groups()[index]?.join("\u0000") !== text) return
-    const next = groups().filter((_, position) => position !== index)
-    setGroups(next)
-    afterRemoval(index, next)
-  }
-  const groupSections = () => createComponent(Index as any, {
-    get each() { return groups() },
-    children: (group: () => string[], index: number) => createComponent(ui.SettingsSection, {
-      title: groupTitle(index),
-      get children() {
-        return [
-          createComponent(ui.SettingsRow, {
-            id: `predictions-group-${index}`,
-            get title() {
-              return text(() => {
-                const count = state()?.preview?.groups[index]?.candidates.length
-                return count === undefined ? (state()?.previewError ? "Match count unavailable" : "Counting matches…") : `${count} ${count === 1 ? "model matches" : "models match"} now`
-              })
-            },
-            get description() { return warnings(() => issuesFor(index).map(issue => issue.message)) },
-            get children() {
-              return box(
-                addMenu(`Add to Group ${index + 1}`, () => index),
-                keyed(() => `${index}:${groups().length}:${locked()}`, () => createComponent(ui.Menu, {
-                  label: `Group ${index + 1} actions`, trigger: "icon", icon: "outline-dots", placement: "bottom-end", disabled: locked(),
-                  items: [
-                    { label: "Move group up", disabled: index === 0, onSelect: () => { setGroups(swap(groups(), index, index - 1)); focusControl(`predictions-group-${index - 1}`, `Group ${index} actions`) } },
-                    { label: "Move group down", disabled: index === groups().length - 1, onSelect: () => { setGroups(swap(groups(), index, index + 1)); focusControl(`predictions-group-${index + 1}`, `Group ${index + 2} actions`) } },
-                    { type: "separator" as const },
-                    { label: "Remove group", icon: "outline-trash" as const, onSelect: () => void removeGroup(index) },
-                  ] as UiMenuEntry[],
-                })))
-            },
-          }),
-          createComponent(Index as any, {
-            get each() { return group() },
-            children: (selector: () => string, entry: number) => createComponent(ui.SettingsRow, {
-              id: `predictions-entry-${index}-${entry}`,
-              get title() { return text(() => `${entry + 1}. ${display(selector())}`) },
-              get description() {
-                return column(note(() => entryDetail(selector())), warnings(() => issuesFor(index, entry).map(issue => issue.message)))
-              },
-              get children() {
-                const name = (position: number, selectorText: string) => `Actions for ${display(selectorText)}, group ${index + 1}, entry ${position + 1}`
-                const moveTo = (to: number) => () => {
-                  const next = groups().map(items => [...items]); next[index] = swap(next[index], entry, to); setGroups(next)
-                  focusControl(`predictions-entry-${index}-${to}`, name(to, next[index][to]))
-                }
-                return box(editButton(selector, index, entry), keyed(() => `${index}:${entry}:${selector()}:${group().length}:${locked()}`, () => createComponent(ui.Menu, {
-                  label: name(entry, selector()), trigger: "icon", icon: "outline-dots", placement: "bottom-end", disabled: locked(),
-                  items: [
-                    { label: "Move up", disabled: entry === 0, onSelect: moveTo(entry - 1) },
-                    { label: "Move down", disabled: entry === group().length - 1, onSelect: moveTo(entry + 1) },
-                    { type: "separator" as const },
-                    { label: "Remove", icon: "outline-trash" as const, onSelect: () => {
-                      const next = groups().map(items => [...items]); next[index].splice(entry, 1)
-                      const kept = next.filter(items => items.length)
-                      setGroups(kept)
-                      if (next[index].length) { const target = Math.min(entry, next[index].length - 1); focusControl(`predictions-entry-${index}-${target}`, name(target, next[index][target])) }
-                      else afterRemoval(index, kept)
-                    } },
-                  ] as UiMenuEntry[],
-                })))
-              },
-            }),
+  const offs: Off[] = [
+    timeoutEditor.onChange(value => {
+      if (syncingTimeout || disposed) return
+      const trimmed = value.trim()
+      edit({ timeoutMs: /^[0-9]+$/.test(trimmed) ? Number(trimmed) : null })
+    }),
+    host.sessions.onRouted(() => syncTarget(false)),
+    host.servers.onChanged(() => syncTarget(true)),
+    ...(onInvalidate
+      ? [
+          onInvalidate(reason => {
+            const prevPinned = pinned
+            syncTarget(false)
+            if (pinned === prevPinned && (reason === "config.updated" || reason === "plugin.updated")) {
+              refreshCleanDraft()
+            }
           }),
         ]
-      },
-    }),
+      : []),
+    ...(onVisit ? [onVisit(refreshCleanDraft)] : []),
+  ]
+
+  syncTarget(false)
+
+  register.dialog({
+    id: "predictions-pattern",
+    title: "Model pattern",
+    render: data => patternDialog(pageCtx, data),
   })
 
-  const saveMessage = () => {
-    const value = state()
-    if (!value) return undefined
-    if (value.error) return `${value.error} If this persists, update the Predictions plugin on both this client and the server.`
-    const result = value.lastSave
-    // Say why Save is off, next to Save, whichever section the problem is in.
-    if (!result) return value.issues.find(issue => issue.severity === "error")?.message
-    if (result.kind === "saved") return "Saved. The new settings are active."
-    if (result.kind === "saved_not_active") return "Saved on disk, but activation is not verified. Reopen settings to check the active values."
-    if (result.kind === "invalid") return result.issues.find(issue => issue.field === "contextFile")?.message ?? "Fix the highlighted settings before saving."
-    return result.message
-  }
-  // Context file row. The editor reads the status and stages changes; this decides what to show and which actions to offer.
-  const [contextOpenFailed, setContextOpenFailed] = createSignal(false)
-  const contextView = (): "checking" | "unsupported" | "unavailable" | "unset" | "set" => {
-    const value = state()
-    if (!value || value.contextLoading || value.context === undefined) return "checking"
-    if (value.context === "unsupported" || value.context === "unavailable") return value.context
-    return value.context.set ? "set" : "unset"
-  }
-  const contextStatusNow = () => { const value = state()?.context; return typeof value === "object" && value.set ? value : undefined }
-  const contextStaged = () => state()?.contextChange
-  const contextStagedCopy = () => { const change = contextStaged(); return change === "managed" ? contextFileText.staged : change === "none" ? contextFileText.stagedOff : undefined }
-  const contextMissing = () => contextStatusNow()?.state === "missing"
-  const contextLocked = () => locked() || !!state()?.contextLoading
-  // Open and Show need this computer: the desktop host exists and the editor is pinned to the built-in server.
-  const contextLocal = () => { version(); return !!ctx.desktop && pinned?.target.serverID === "sidecar" }
-  // Show needs a real absolute path on this computer. Open hands the path to the system's default handler, which runs a program,
-  // so it is offered only for the server's own file or a hand-set path with a text extension.
-  const contextTarget = () => { const status = contextStatusNow(); return status && status.state !== "missing" && /^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(status.absolute) ? status : undefined }
-  const contextRevealable = () => contextView() === "set" && contextLocal() && !!contextTarget()
-  const contextOpenable = () => { const target = contextTarget(); return contextRevealable() && !!target && (target.managed || /\.(?:md|markdown|txt)$/i.test(target.absolute)) }
-  const contextPathLine = () => {
-    const status = contextStatusNow()
-    if (!status) return undefined
-    return status.state === "ok" && status.bytes !== undefined && !contextStaged() ? contextFileText.okLine(status.path, status.bytes) : status.path
-  }
-  const contextIssueLine = () => { const status = contextStatusNow(); return status && !contextStaged() ? contextFileText.issue(status.state, status.bytes) : undefined }
-  const stageContext = (change: "managed" | "none" | undefined) => {
-    current()?.setContextFile(change)
-    focusControl("predictions-advanced-context-file", ...(change === undefined ? ["Use a context file", "Stop using", "Create it again", "Use predictions-context.md instead"] : ["Undo"]))
-  }
-  // Only the file opened or shown can fail here; a successful action clears an earlier failure.
-  const openContextFile = async (show: boolean) => {
-    const status = contextTarget()
-    const desktop = ctx.desktop
-    if (!status || !desktop || !(show ? contextRevealable() : contextOpenable())) return
-    let opened = false
-    try {
-      if (show) opened = await desktop.reveal(status.absolute)
-      else { await desktop.launch(status.absolute); opened = true }
-    } catch { opened = false }
-    if (!disposed) setContextOpenFailed(!opened)
-  }
-  const contextDescription = () => column(
-    when(() => contextView() === "checking", () => note(() => contextFileText.checking)),
-    when(() => contextView() === "unsupported", () => column(note(() => setupText.contextFileManual), note(() => contextFileText.unsupported))),
-    when(() => contextView() === "unavailable", () => note(() => contextFileText.unavailable)),
-    when(() => contextView() === "unavailable" && !!contextStaged(), () => note(contextStagedCopy)),
-    when(() => contextView() === "unset", () => note(() => contextStagedCopy() ?? setupText.contextFile)),
-    when(() => contextView() === "set", () => note(contextPathLine)),
-    when(() => contextView() === "set" && !contextStaged() && contextStatusNow()?.state === "empty", () => note(() => contextFileText.empty)),
-    when(() => contextView() === "set" && !!contextStaged(), () => note(contextStagedCopy)),
-    warnings(() => { const issue = contextIssueLine(); return issue ? [issue] : [] }),
-    when(() => contextOpenFailed(), () => note(() => contextFileText.openFailed, "alert")),
-    when(() => !!contextFileIssue(state()), () => note(() => contextFileIssue(state()), "alert")),
-  )
-  const contextActions = () => box(
-    when(() => contextView() === "checking", () => createComponent(ui.Loader, {})),
-    when(() => contextView() === "unset" && !contextStaged(), () => button(() => "Use a context file", () => stageContext("managed"), { variant: "contrast", disabled: contextLocked })),
-    when(() => contextView() === "set" && !contextStaged() && contextMissing() && contextStatusNow()?.managed === true, () => button(() => "Create it again", () => stageContext("managed"), { disabled: contextLocked })),
-    when(() => contextView() === "set" && !contextStaged() && contextMissing() && contextStatusNow()?.managed === false, () => button(() => "Use predictions-context.md instead", () => stageContext("managed"), { disabled: contextLocked })),
-    when(() => !!contextStaged(), () => button(() => "Undo", () => stageContext(undefined), { disabled: contextLocked })),
-    when(() => contextView() === "set" && !contextStaged(), () => button(() => "Stop using", () => stageContext("none"), { disabled: contextLocked })),
-    when(contextOpenable, () => button(() => "Open file", () => void openContextFile(false))),
-    when(contextRevealable, () => button(() => contextFileText.reveal(ctx.desktop?.os), () => void openContextFile(true))),
-    when(() => contextView() === "unset" || contextView() === "set" || contextView() === "unavailable", () => button(() => "Check again", () => void pinned?.editor.refreshContext(), { disabled: () => !!state()?.contextLoading })),
-  )
-  const contextFileRow = () => createComponent(ui.SettingsRow, {
-    id: "predictions-advanced-context-file", title: "Context file",
-    get description() { return contextDescription() },
-    get children() { return contextActions() },
-  })
-
-  const content = () => createComponent(ui.SettingsLayout, {
+  register.page({
+    id: "predictions",
     title: "Predictions",
-    get description() { version(); return pinned ? `User prediction preferences on ${pinned.target.label}. ${setupText.scope}` : "Connect to an OpenCode server to review prediction settings." },
-    get actions() { return button(() => "Prediction status and preview", () => void openStatus()) },
-    get children() {
-      return [
-        when(() => !!switching(), () => createComponent(ui.SettingsSection, {
-          get children() {
-            return createComponent(ui.SettingsRow, {
-              id: "predictions-switch", title: text(() => `Switch to ${switching()?.label}`),
-              description: text(() => state()?.dirty ? "This page has unsaved changes for another server. Switching discards them." : "The selected server changed."),
-              get children() {
-                return button(() => "Switch server", async () => {
-                  const next = switching()
-                  if (!next || (state()?.dirty && !await ctx.dialogs.confirm({ title: "Discard unsaved prediction settings?", description: `Your changes apply to ${pinned?.target.label} and will be discarded.`, confirm: "Discard and switch", danger: true }))) return
-                  pinned?.editor.dispose(); open(next)
-                }, { disabled: () => !!state()?.saving })
-              },
-            })
-          },
-        })),
-        when(() => { version(); return !pinned || (!state()?.snapshot && !state()?.loading && !state()?.error) }, () => createComponent(ui.SettingsSection, { get children() { return createComponent(ui.SettingsRow, { id: "predictions-unavailable", title: "Settings are not connected", description: "Open a project or connect to an OpenCode server to edit prediction settings." }) } })),
-        when(() => !!state()?.loading, () => createComponent(ui.SettingsSection, { get children() { return createComponent(ui.SettingsRow, { id: "predictions-loading", title: "Loading settings", get children() { return createComponent(ui.Loader, {}) } }) } })),
-        when(() => !!state()?.error, () => createComponent(ui.SettingsSection, {
-          get children() { return createComponent(ui.SettingsRow, { id: "predictions-error", title: "Settings are unavailable", get description() { return note(saveMessage, "alert") }, get children() { return button(() => "Try again", () => void pinned?.editor.load()) } }) },
-        })),
-        when(() => !!state()?.snapshot && !state()?.snapshot?.writable, () => createComponent(ui.SettingsSection, {
-          get children() {
-            return createComponent(ui.SettingsRow, { id: "predictions-readonly", title: "Read-only", get description() { return note(() => (state()?.snapshot?.reason ?? "This configuration cannot be edited here.") + " Current values are shown; edit the configuration file manually to change them.") }, get children() { return button(() => "Check again", () => void pinned?.editor.load()) } })
-          },
-        })),
-        when(() => !!state()?.snapshot, () => [
-          createComponent(ui.SettingsSection, {
-            title: "Behavior",
-            get footer() { return note(() => flag("enabled", true) ? undefined : setupText.disabled) },
-            get children() {
-              return [
-                createComponent(ui.SettingsRow, { id: "predictions-enabled", title: "Enable Predictions", description: "Suggest a next prompt after a completed reply.", get children() { return createComponent(ui.Switch, { get checked() { return flag("enabled", true) }, onChange: (checked: boolean) => edit({ enabled: checked }), label: "Enable Predictions", hideLabel: true, get disabled() { return locked() } }) } }),
-                createComponent(ui.SettingsRow, { id: "predictions-automatic", title: "Predict After Replies", description: "Predict automatically after each reply. When off, request predictions manually.", get children() { return createComponent(ui.Switch, { get checked() { return flag("automatic", true) }, onChange: (checked: boolean) => edit({ automatic: checked }), label: "Predict After Replies", hideLabel: true, get disabled() { return locked() } }) } }),
-                createComponent(ui.SettingsRow, { id: "predictions-escalation", title: "Escalation Mode", description: setupText.escalation, get children() { return createComponent(ui.Select, { options: escalationOptions, get value() { return typeof fields().escalation === "string" ? fields().escalation as string : "manual" }, onChange: (value: string) => edit({ escalation: value }), label: "Escalation Mode", get disabled() { return locked() } }) } }),
-              ]
-            },
-          }),
-          createComponent(ui.SettingsSection, {
-            title: "Models",
-            get children() {
-              const explanation = () => column(note(() => setupText.order), note(() => setupText.cost), when(() => !!state()?.previewError, () => note(() => state()?.previewError, "status")))
-              return when(() => groups().length === 0,
-                () => createComponent(ui.SettingsRow, {
-                  id: "predictions-models", title: "No models configured",
-                  get description() { return column(note(() => "Add a model or a model pattern to start predicting."), explanation()) },
-                  get children() { return box(button(() => "Add a model", () => void addModel("new"), { variant: "contrast", disabled: locked }), button(() => "Add model pattern", () => { const editor = current(); patternDialog({ onDone: selector => addTo(editor, "new", selector) }) }, { disabled: locked })) },
+    icon: "comment",
+    entries: [
+      { id: "predictions", title: "Predictions Setup", description: "Configure prediction models and behavior", keywords: "predictions setup settings" },
+      ...setupEntries,
+    ],
+    render(view, props) {
+      if (props.target !== lastTargetProp) {
+        lastTargetProp = props.target
+        if (props.target?.startsWith("predictions-advanced")) advanced = true
+      }
+
+      const now = Date.now()
+      const resumedAfterGap =
+        lastRenderAt !== undefined &&
+        now - lastRenderAt >= renderGapReloadMs &&
+        (lastLoadAt === undefined || now - lastLoadAt >= visitDedupeMs)
+      lastRenderAt = now
+      if (resumedAfterGap && !gapReloadTimer) {
+        gapReloadTimer = later(() => {
+          gapReloadTimer = undefined
+          refreshCleanDraft()
+        }, 0)
+      }
+
+      const nextTarget = target()
+      const listed = pinned ? serverListed(pinned.target.server) : true
+      const memoVersion = `${signal.version()}:${advanced ? 1 : 0}:${pinned?.key ?? ""}:${listed ? 1 : 0}:${nextTarget ? `${nextTarget.server}:${nextTarget.directory}:${nextTarget.local}` : ""}`
+
+      return view.Memo("predictions-settings-page", memoVersion, () => {
+        const ui = host.ui
+        const currentState = state()
+        const fields = currentState?.fields ?? {}
+        const flag = (name: "enabled" | "automatic" | "includeGithubPRContext" | "debug", fallback: boolean) =>
+          typeof fields[name] === "boolean" ? (fields[name] as boolean) : fallback
+        const isReadOnly = readOnly()
+        const isLocked = locked()
+        const switchTarget = switching()
+
+        const pageDescription = pinned
+          ? `User prediction preferences on ${serverLabel(pinned.target)}. ${setupText.scope}`
+          : "Connect to an OpenCode server to review prediction settings."
+
+        const children: unknown[] = [
+          ui.row({ w: "full", align: "center", justify: "between", gap: 12, wrap: true }, [
+            ui.text(pageDescription, { size: 13, color: "text-weak", wrap: true, grow: 1, shrink: true }),
+            ui.button({
+              text: "Prediction status and preview",
+              size: "small",
+              variant: "neutral",
+              onPress: () => openStatus(),
+            }),
+          ]),
+        ]
+
+        if (switchTarget) {
+          children.push(
+            ui.settingsList({}, [
+              ui.settingsRow(
+                {
+                  id: "predictions-switch",
+                  title: `Switch to ${serverLabel(switchTarget)}`,
+                  description: currentState?.dirty
+                    ? "This page has unsaved changes for another server. Switching discards them."
+                    : "The selected server changed.",
+                },
+                ui.button({
+                  text: "Switch server",
+                  size: "small",
+                  variant: "neutral",
+                  disabled: !!currentState?.saving,
+                  onPress: press(pageCtx, async () => {
+                    const next = switching()
+                    if (!next || !pinned) return
+                    const pinnedKey = pinned.key
+                    if (state()?.dirty) {
+                      const confirmed = await host.dialogs.confirm({
+                        title: "Discard unsaved prediction settings?",
+                        body: `Your changes apply to ${serverLabel(pinned.target)} and will be discarded.`,
+                        confirmLabel: "Discard and switch",
+                        destructive: true,
+                      })
+                      if (!confirmed || disposed) return
+                      const latest = switching()
+                      if (!latest || pinned?.key !== pinnedKey || targetKey(latest) !== targetKey(next)) return
+                    }
+                    if (disposed) return
+                    pinned?.editor.dispose()
+                    open(next)
+                  }),
                 }),
-                () => createComponent(ui.SettingsRow, {
-                  id: "predictions-models", title: "Fallback order",
-                  get description() { return explanation() },
-                  get children() {
-                    return box(
-                      addMenu("Add group", () => "new"),
-                      createComponent(ui.Tooltip, { value: "Refresh matches", get children() { return createComponent(ui.IconButton, { icon: "refresh", label: "Refresh matches", size: "small", variant: "ghost-muted", get busy() { return !!state()?.previewing }, get disabled() { return locked() }, onClick: () => void pinned?.editor.preview() }) } }))
+              ),
+            ]),
+          )
+        }
+
+        const missingServerError =
+          !!pinned &&
+          !!currentState?.error &&
+          (pinned.failedWithoutServer || !serverListed(pinned.target.server))
+
+        if (!pinned || (!currentState?.loading && (missingServerError || (!currentState?.snapshot && !currentState?.error)))) {
+          children.push(
+            ui.settingsList({}, [
+              ui.settingsRow({
+                id: "predictions-unavailable",
+                title: "Settings are not connected",
+                description: "Open a project or connect to an OpenCode server to edit prediction settings.",
+              }),
+            ]),
+          )
+        }
+
+        if (currentState?.loading) {
+          children.push(
+            ui.settingsList({}, [
+              ui.settingsRow({ id: "predictions-loading", title: "Loading settings" }, ui.loader({})),
+            ]),
+          )
+        }
+
+        if (currentState?.error && !missingServerError) {
+          children.push(
+            ui.settingsList({}, [
+              ui.settingsRow(
+                {
+                  id: "predictions-error",
+                  role: "alert",
+                  title: "Settings are unavailable",
+                  description: saveMessage(currentState),
+                },
+                ui.button({
+                  text: "Try again",
+                  size: "small",
+                  variant: "neutral",
+                  onPress: () => {
+                    if (pinned) loadEditor(pinned.editor)
                   },
-                }))
-            },
-          }),
-          groupSections(),
-          createComponent(ui.SettingsSection, {
-            title: "Advanced",
-            get children() {
-              return [
-                createComponent(ui.SettingsRow, { id: "predictions-advanced", title: "Advanced settings", description: "Timeout, recent interactions, context sources and debug notices.", get children() { return button(() => (advanced() ? "Hide advanced settings" : "Show advanced settings"), () => setAdvanced(!advanced())) } }),
-                when(advanced, () => [
-                  createComponent(ui.SettingsRow, { id: "predictions-advanced-timeout", title: "Timeout per model", get description() { return column(note(() => `Milliseconds, a whole number from 1 to 2147483647. Default ${defaultTimeoutMs}.`), when(() => !!state()?.issues.some(issue => issue.field === "timeoutMs" && issue.severity === "error"), () => note(() => state()?.issues.find(issue => issue.field === "timeoutMs")?.message, "alert"))) }, get children() { return createComponent(ui.TextInput, { get value() { return timeoutText() ?? String(fields().timeoutMs ?? defaultTimeoutMs) }, onInput: (value: string) => { setTimeoutText(value); const text = value.trim(); edit({ timeoutMs: /^[0-9]+$/.test(text) ? Number(text) : null }) }, label: "Timeout per model", get disabled() { return locked() }, get invalid() { return !!state()?.issues.some(issue => issue.field === "timeoutMs" && issue.severity === "error") } }) } }),
-                  createComponent(ui.SettingsRow, { id: "predictions-advanced-context", title: "Recent interactions", description: "How many recent interactions predictions read, 1 to 5. Default 3.", get children() { return createComponent(ui.Select, { options: turnOptions, get value() { return String(fields().contextTurns ?? 3) }, onChange: (value: string) => edit({ contextTurns: Number(value) }), label: "Recent interactions", get disabled() { return locked() } }) } }),
-                  contextFileRow(),
-                  createComponent(ui.SettingsRow, { id: "predictions-advanced-github", title: "Include GitHub PR context", description: setupText.github, get children() { return createComponent(ui.Switch, { get checked() { return flag("includeGithubPRContext", false) }, onChange: (checked: boolean) => edit({ includeGithubPRContext: checked }), label: "Include GitHub PR context", hideLabel: true, get disabled() { return locked() } }) } }),
-                  createComponent(ui.SettingsRow, { id: "predictions-advanced-debug", title: "Debug notices", description: "Show safe progress and failure notices, never raw provider errors.", get children() { return createComponent(ui.Switch, { get checked() { return flag("debug", false) }, onChange: (checked: boolean) => edit({ debug: checked }), label: "Debug notices", hideLabel: true, get disabled() { return locked() } }) } }),
-                ]),
-              ]
-            },
-          }),
+                }),
+              ),
+            ]),
+          )
+        }
+
+        if (currentState?.snapshot && !currentState.snapshot.writable) {
+          children.push(
+            ui.settingsList({}, [
+              ui.settingsRow(
+                {
+                  id: "predictions-readonly",
+                  title: "Read-only",
+                  description: `${currentState.snapshot.reason ?? "This configuration cannot be edited here."} Current values are shown; edit the configuration file manually to change them.`,
+                },
+                ui.button({
+                  text: "Check again",
+                  size: "small",
+                  variant: "neutral",
+                  onPress: () => {
+                    if (pinned) loadEditor(pinned.editor)
+                  },
+                }),
+              ),
+            ]),
+          )
+        }
+
+        if (currentState?.snapshot) {
+          children.push(
+            ui.settingsList({ title: "Behavior" }, [
+              ui.settingsRow(
+                {
+                  id: "predictions-enabled",
+                  title: "Enable Predictions",
+                  description: "Suggest a next prompt after a completed reply.",
+                },
+                ui.switch({
+                  label: "Enable Predictions",
+                  checked: flag("enabled", true),
+                  disabled: isLocked,
+                  onChange: (event: { checked?: boolean }) => edit({ enabled: Boolean(event.checked) }),
+                }),
+              ),
+              ui.settingsRow(
+                {
+                  id: "predictions-automatic",
+                  title: "Predict After Replies",
+                  description: "Predict automatically after each reply. When off, request predictions manually.",
+                },
+                ui.switch({
+                  label: "Predict After Replies",
+                  checked: flag("automatic", true),
+                  disabled: isLocked,
+                  onChange: (event: { checked?: boolean }) => edit({ automatic: Boolean(event.checked) }),
+                }),
+              ),
+              ui.settingsRow(
+                {
+                  id: "predictions-escalation",
+                  title: "Escalation Mode",
+                  description: setupText.escalation,
+                },
+                ui.select({
+                  label: "Escalation Mode",
+                  options: escalationOptions,
+                  value: typeof fields.escalation === "string" ? fields.escalation : "manual",
+                  disabled: isLocked,
+                  onChange: (event: { value?: string }) => {
+                    if (typeof event.value === "string") edit({ escalation: event.value })
+                  },
+                }),
+              ),
+            ]),
+          )
+
+          if (!flag("enabled", true)) {
+            children.push(ui.text(setupText.disabled, { size: 12, color: "text-weak", wrap: true }))
+          }
+
+          for (const section of modelSections(pageCtx)) {
+            if (section) children.push(section)
+          }
+
+          const timeoutError = currentState.issues.find(issue => issue.field === "timeoutMs" && issue.severity === "error")?.message
+
+          children.push(
+            ui.settingsList({ title: "Advanced" }, [
+              ui.settingsRow(
+                {
+                  id: "predictions-advanced",
+                  title: "Advanced settings",
+                  description: "Timeout, recent interactions, context sources and debug notices.",
+                },
+                ui.button({
+                  text: advanced ? "Hide advanced settings" : "Show advanced settings",
+                  size: "small",
+                  variant: "neutral",
+                  onPress: () => {
+                    advanced = !advanced
+                    refresh()
+                  },
+                }),
+              ),
+              ...(advanced
+                ? [
+                    ui.settingsRow(
+                      {
+                        id: "predictions-advanced-timeout",
+                        title: "Timeout per model",
+                        description: `Milliseconds, a whole number from 1 to 2147483647. Default ${defaultTimeoutMs}.`,
+                      },
+                      ui.col({ gap: 4, align: "end" }, [
+                        ui.field({
+                          editor: timeoutEditor,
+                          label: "Timeout per model",
+                          size: "small",
+                          disabled: isLocked,
+                          invalid: !!timeoutError,
+                        }),
+                        timeoutError ? ui.text(timeoutError, { role: "alert", size: 12, color: "status-danger", wrap: true }) : undefined,
+                      ]),
+                    ),
+                    ui.settingsRow(
+                      {
+                        id: "predictions-advanced-context",
+                        title: "Recent interactions",
+                        description: "How many recent interactions predictions read, 1 to 5. Default 3.",
+                      },
+                      ui.select({
+                        label: "Recent interactions",
+                        options: turnOptions,
+                        value: String(fields.contextTurns ?? 3),
+                        disabled: isLocked,
+                        onChange: (event: { value?: string }) => {
+                          if (typeof event.value === "string") edit({ contextTurns: Number(event.value) })
+                        },
+                      }),
+                    ),
+                    contextFileRow(pageCtx),
+                    ui.settingsRow(
+                      {
+                        id: "predictions-advanced-github",
+                        title: "Include GitHub PR context",
+                        description: setupText.github,
+                      },
+                      ui.switch({
+                        label: "Include GitHub PR context",
+                        checked: flag("includeGithubPRContext", false),
+                        disabled: isLocked,
+                        onChange: (event: { checked?: boolean }) => edit({ includeGithubPRContext: Boolean(event.checked) }),
+                      }),
+                    ),
+                    ui.settingsRow(
+                      {
+                        id: "predictions-advanced-debug",
+                        title: "Debug notices",
+                        description: "Show safe progress and failure notices, never raw provider errors.",
+                      },
+                      ui.switch({
+                        label: "Debug notices",
+                        checked: flag("debug", false),
+                        disabled: isLocked,
+                        onChange: (event: { checked?: boolean }) => edit({ debug: Boolean(event.checked) }),
+                      }),
+                    ),
+                  ]
+                : []),
+            ]),
+          )
+
+          const hasSavedOverrides = Object.keys(currentState.snapshot.overrides ?? {}).length > 0
           // Reset edits the draft across every section, so it sits just before the Save row that commits it.
-          createComponent(ui.SettingsSection, {
-            get children() {
-              const saved = () => Object.keys(state()?.snapshot?.overrides ?? {}).length > 0
-              return createComponent(ui.SettingsRow, {
-                id: "predictions-reset", title: "Reset to defaults",
-                get description() { return note(() => saved() ? "Replace every setting on this page with its default. Nothing changes until you save." : "Every setting already uses its default.") },
-                get children() {
-                  return button(() => "Reset to defaults", async () => {
-                    if (state()?.dirty && !await ctx.dialogs.confirm({ title: "Replace unsaved prediction settings?", description: "This replaces your draft with defaults. Save to apply the reset.", confirm: "Reset to defaults" })) return
-                    current()?.resetPreferences(); setTimeoutText(undefined)
-                  }, { disabled: () => locked() || !saved() })
+          children.push(
+            ui.settingsList({}, [
+              ui.settingsRow(
+                {
+                  id: "predictions-reset",
+                  title: "Reset to defaults",
+                  description: hasSavedOverrides
+                    ? "Replace every setting on this page with its default. Nothing changes until you save."
+                    : "Every setting already uses its default.",
                 },
-              })
-            },
-          }),
-          createComponent(ui.SettingsSection, {
-            get footer() { return note(saveMessage, "status") },
-            get children() {
-              return createComponent(ui.SettingsRow, {
-                id: "predictions-save", title: "Save changes", get description() { return note(() => setupText.warning) },
-                get children() {
-                  return box(
-                    when(() => !!state()?.blocked, () => button(() => "Reload settings", async () => {
-                      if (state()?.dirty && !await ctx.dialogs.confirm({ title: "Discard unsaved prediction settings?", description: "Reloading shows the saved settings and discards your unsaved changes.", confirm: "Reload and discard", danger: true })) return
-                      setTimeoutText(undefined); void pinned?.editor.load()
-                    }, { disabled: () => !!state()?.saving })),
-                    button(() => "Discard changes", () => { current()?.discard(); setTimeoutText(undefined) }, { disabled: () => !state()?.dirty || !!state()?.saving }),
-                    button(() => (state()?.saving ? "Saving…" : "Save changes"), () => void current()?.save(), { variant: "contrast", disabled: () => readOnly() || !state()?.dirty || !!state()?.saving || blocksSave(state()?.issues ?? []) }))
+                ui.button({
+                  text: "Reset to defaults",
+                  size: "small",
+                  variant: "neutral",
+                  disabled: isLocked || !hasSavedOverrides,
+                  onPress: press(pageCtx, async () => {
+                    if (
+                      state()?.dirty &&
+                      !(await host.dialogs.confirm({
+                        title: "Replace unsaved prediction settings?",
+                        body: "This replaces your draft with defaults. Save to apply the reset.",
+                        confirmLabel: "Reset to defaults",
+                      }))
+                    ) {
+                      return
+                    }
+                    const ed = current()
+                    if (!ed) return
+                    ed.resetPreferences()
+                    syncTimeoutFromState()
+                  }),
+                }),
+              ),
+            ]),
+          )
+
+          const statusText = saveMessage(currentState)
+          children.push(
+            ui.settingsList({}, [
+              ui.settingsRow(
+                {
+                  id: "predictions-save",
+                  title: "Save changes",
+                  description: setupText.warning,
                 },
-              })
-            },
-          }),
-        ]),
-      ]
+                ui.row({ gap: 8, wrap: true, justify: "end" }, [
+                  currentState.blocked
+                    ? ui.button({
+                        text: "Reload settings",
+                        size: "small",
+                        variant: "neutral",
+                        disabled: !!currentState.saving,
+                        onPress: press(pageCtx, async () => {
+                          if (
+                            state()?.dirty &&
+                            !(await host.dialogs.confirm({
+                              title: "Discard unsaved prediction settings?",
+                              body: "Reloading shows the saved settings and discards your unsaved changes.",
+                              confirmLabel: "Reload and discard",
+                              destructive: true,
+                            }))
+                          ) {
+                            return
+                          }
+                          if (pinned) loadEditor(pinned.editor)
+                        }),
+                      })
+                    : undefined,
+                  ui.button({
+                    text: "Discard changes",
+                    size: "small",
+                    variant: "neutral",
+                    disabled: !currentState.dirty || !!currentState.saving,
+                    onPress: () => {
+                      current()?.discard()
+                      syncTimeoutFromState()
+                    },
+                  }),
+                  ui.button({
+                    text: currentState.saving ? "Saving…" : "Save changes",
+                    size: "small",
+                    variant: "contrast",
+                    disabled: isReadOnly || !currentState.dirty || !!currentState.saving || blocksSave(currentState.issues),
+                    onPress: press(pageCtx, async () => {
+                      const ed = current()
+                      if (!ed) return
+                      const result = await ed.save()
+                      if (pinned?.editor === ed && (result.kind === "saved" || result.kind === "saved_not_active")) {
+                        lastSaveAt = Date.now()
+                      }
+                      if (!disposed && !state()?.dirty) syncTimeoutFromState()
+                    }),
+                  }),
+                ]),
+              ),
+            ]),
+          )
+
+          if (statusText) {
+            children.push(ui.text(statusText, { role: "status", size: 12, color: "text-weak", wrap: true }))
+          }
+        }
+
+        return ui.col({ w: "full", gap: 16 }, children)
+      })
     },
   })
 
-  ctx.add(SettingsPage, {
-    id: "predictions", title: "Predictions", icon: "comment", entries: [{ id: "predictions", title: "Predictions Setup", description: "Configure prediction models and behavior", keywords: "predictions setup settings" }, ...setupEntries],
-    render: input => {
-      if (input.target?.startsWith("predictions-advanced")) setAdvanced(true)
-      // Re-run when the host's server or location becomes available later.
-      createRenderEffect(() => { version(); ensure() })
-      // Reloading on each visit refreshes a clean draft; an unsaved draft is kept.
-      if (pinned && !pinned.editor.state().dirty && !pinned.editor.state().saving && pinned.editor.state().snapshot) void pinned.editor.load()
-      return content()
-    },
-  })
-  ctx.add(Command, { id: "setup", title: "Predictions Setup", group: "Predictions", keywords: "settings configure models", run: () => ctx.layout.settings("predictions") })
-  return () => { disposed = true; clearTimeout(previewTimer); for (const timer of timers) clearTimeout(timer); timers.clear(); pinned?.editor.dispose(); pinned = undefined }
+  return () => {
+    if (disposed) return
+    disposed = true
+    gapReloadTimer = undefined
+    for (const off of offs) off()
+    for (const timer of timers) clearTimeout(timer)
+    timers.clear()
+    cancelModelPreview(pageCtx)
+    pinned?.editor.dispose()
+    pinned = undefined
+  }
 }

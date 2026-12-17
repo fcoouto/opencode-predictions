@@ -1,0 +1,7 @@
+#:schema ../../node_modules/opencode-gui-types/gui-experimental/plugin.schema.json
+id = "opencode-predictions"
+name = "Predictions"
+version = "0.6.0"
+contract = "1.15"
+capabilities = ["server-write"]
+description = "OpenCode plugin for AI next-prompt suggestions: ghost-text prompt autocomplete in OpenCode Desktop and the CLI. Press Tab to accept."

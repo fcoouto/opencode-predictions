@@ -1,100 +1,191 @@
-import { Command, Plugin, createKeyed } from "@opencode/plugin/gui"
-import { onCleanup, createComponent, createSignal } from "solid-js"
-import type { Data } from "@opencode/client/solid"
-import { createDesktopAdapter } from "./adapters/desktop.ts"
-import { startClient } from "./client.ts"
-import { Predictions } from "./rpc.ts"
-import type { Reply, Status } from "./service.ts"
-import { pluginVersion, feedbackRevision, configurationNotice, type Notice } from "./feedback.ts"
-import { registerSetupGUI } from "./setup-gui.ts"
+import plugin from "@opencode/plugin"
+import type { DesktopHost, Off } from "./adapters/desktop-host.ts"
+import { startDesktopPlugin } from "./desktop-plugin.ts"
 
-export default Plugin.define({
-  setup(ctx) {
-    const adapter = createDesktopAdapter(document, () => ctx.screen.current()?.composer)
-    const session = () => ctx.sessions.current()
-    const connection = () => {
-      const value = session()
-      if (value?.location) return { server: value.server, location: value.location }
-      const server = ctx.servers.get("sidecar")
-      const location = server?.data.location.default()
-      return server && location ? { server, location } : undefined
-    }
-    let errorToast: { dismiss(): void } | undefined
-    const client = startClient({
-      memory: ctx.storage?.memory("prediction-lifecycle", { initial: { mounted: false, suppressed: [] as string[] } }),
-      scope: () => { const value = connection(); return value ? JSON.stringify([value.server.id, value.location]) : undefined },
-      state: () => {
-        const value = session()
-        if (!value || !value.server.connected || !value.location || value.pending) return
-        const data = value.server.data
-        const info = data.session.get(value.id)
-        if (!info || info.parentID || info.outcome === "interrupted" || data.session.status(value.id) !== "idle") return
-        const completion = info.time.idle || info.time.updated
-        if (!completion) return
-        const eligible = adapter.eligible() && !data.session.pending.list(value.id).length && !data.session.permission.list(value.id)?.length && !data.session.form.list(value.id, value.location)?.length
-        return { key: value.key + "/" + value.directory + "/" + completion, sessionID: value.id, completion, eligible, draft: adapter.read(), automaticEligible: !!info.time.idle }
+const off = (conn: Connection): Off => () => conn.Disconnect()
+
+export function createHost(ctx: WindowContext): DesktopHost {
+  const { Composer, Sessions, Servers, Server, Dialog, Menu, Toast, Layout, Commands, System, App, Store } = ctx.services
+  const editors = new WeakMap<object, Editor>()
+  const rawUi = require("@opencode/ui") as unknown as DesktopHost["ui"]
+  // Psychoscript has no Proxy or Reflect: inherit every node constructor from the
+  // module and override only `field`, which unwraps our editor wrapper.
+  const ui: DesktopHost["ui"] = Object.create(rawUi)
+  ui.field = (props: Record<string, unknown>) => {
+    const rawEditor =
+      props && typeof props === "object" && "editor" in props && props.editor && typeof props.editor === "object"
+        ? editors.get(props.editor)
+        : undefined
+    return rawUi.field(rawEditor ? { ...props, editor: rawEditor } : props)
+  }
+
+  return {
+    composer: {
+      active: () => Composer.Active(),
+      focused: () => Composer.Focused(),
+      composing: () => Composer.Composing(),
+      pickerOpen: () => Boolean(Composer.Picker()),
+      quotable: () => Composer.Quotable(),
+      directory: () => Composer.Directory(),
+      text: () => Composer.Text(),
+      insertText: text => Composer.InsertText(text),
+      focus: () => Composer.Focus(),
+      ghost: (text, kind) => {
+        if (text === undefined) Composer.ClearGhostText()
+        else Composer.SetGhostText(text, { kind })
       },
-      status: async signal => {
-        const value = connection()
-        if (!value?.location) throw new Error("No location selected")
-        return await value.server.client.rpc(Predictions).status({}, { location: value.location, signal }) as Status
-      },
-      predict: async (state, requestID, signal, notice, manual, escalation) => {
-        const value = session()
-        if (!value || value.id !== state.sessionID || !value.location) return { reason: "stale" }
-        const rpc = value.server.client.rpc(Predictions)
-        const stop = rpc.events.on("progress", event => { if (event.data.requestID === requestID && event.data.sessionID === state.sessionID) notice(String(event.data.message), event.data.notice as Notice | undefined, typeof event.data.modelName === "string" ? event.data.modelName : undefined) })
-        try { return await rpc.predict({ sessionID: state.sessionID, completion: state.completion, requestID, ...(manual ? { manual: true } : {}), ...(escalation ? { escalation } : {}) }, { location: value.location, signal }) as Reply } finally { stop() }
-      },
-      paint: adapter.paint,
-      hint: available => {
-        const names: Record<string, string> = { "⌥": "Option", "⇧": "Shift", "⌃": "Control", "⌘": "Command" }
-        const value = session()
-        const last = available && value ? value.server.data.session.message?.list(value.id).findLast(message => message.type === "user" || message.type === "assistant" || message.type === "compaction" && message.status !== "failed") : undefined
-        const completed = last?.type === "assistant" && last.time.completed !== undefined && last.finish !== "tool-calls" && last.content.some(part => part.type === "text" && part.text.trim())
-        const keys = completed ? ctx.keybinds?.keybind("opencode-predictions.request-shortcut") : undefined
-        adapter.hint(keys?.length ? `${keys.map(key => names[key] ?? key).join(" + ")} for a Prediction.` : undefined)
-      },
-      insert: adapter.insert,
-      communicate: adapter.communicate,
-      focus: () => ctx.screen.current()?.composer.focus(),
-      show: notice => {
-        const toast = ctx.toast.show({ title: notice.title, description: notice.message, variant: notice.severity === "error" ? "error" : "default", persistent: !!notice.persistent, duration: 8000, ...(notice.severity !== "info" ? { actions: [configurationNotice(notice) ? { label: "Open Predictions Setup", run: () => ctx.layout.settings("predictions") } : { label: "Open prediction status", run: () => client.status() }] } : {}) })
-        if (notice.severity !== "info") errorToast = toast
-      },
-      clearNotice: () => { errorToast?.dismiss(); errorToast = undefined },
-      openStatus: view => {
-        ctx.dialogs.open(dialog => {
-          const [technical, setTechnical] = createSignal(false)
-          const content = document.createElement("div")
-          content.setAttribute("data-prediction-status", "")
-          content.style.whiteSpace = "pre-wrap"
-          content.style.overflowWrap = "anywhere"
-          content.textContent = view.summary
-          return createComponent(ctx.ui.Dialog, {
-            title: "Prediction status and preview", size: "large", children: content,
-            footer: [
-              createComponent(ctx.ui.Button, { children: "Close", onClick: () => dialog.close() }),
-              createComponent(ctx.ui.Button, { children: "Predictions Setup", onClick: () => { dialog.close(); ctx.layout.settings("predictions") } }),
-              createComponent(ctx.ui.Button, { get children() { return technical() ? "Status summary" : "Technical details" }, variant: "contrast", onClick: () => { setTechnical(!technical()); content.textContent = technical() ? view.details : view.summary } }),
-            ],
-          })
+      onText: fn => off(Composer.TextChanged.Connect(fn)),
+      onFocus: fn => off(Composer.FocusChanged.Connect(fn)),
+    },
+    sessions: {
+      routed: () => Sessions.Routed() ?? undefined,
+      onChanged: fn => off(Sessions.Changed.Connect(fn)),
+      onRouted: fn => off(Sessions.RoutedChanged.Connect(() => fn())),
+    },
+    servers: {
+      list: () => Servers.List(),
+      onChanged: fn => off(Servers.Changed.Connect(fn)),
+    },
+    server: {
+      request: (method, path, body, options) => Server.RequestAsync(method, path, body, options),
+      rpc: (rpcID, method, input, options) => Server.RpcAsync(rpcID, method, input, options),
+      onEvent: (prefix, server, fn) => off(Server.OnEvent(prefix, { server }).Connect(fn)),
+    },
+    run<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
+      if (signal.aborted) return Promise.reject(signal.reason)
+      return new Promise<T>((resolve, reject) => {
+        let settled = false
+        let aborted = false
+        let handle: TaskHandle | undefined
+        const onAbort = () => {
+          if (settled) return
+          settled = true
+          aborted = true
+          signal.removeEventListener("abort", onAbort)
+          if (handle) task.cancel(handle)
+          reject(signal.reason)
+        }
+        signal.addEventListener("abort", onAbort, { once: true })
+        handle = task.spawn(async () => {
+          try {
+            const value = await work()
+            if (settled) return
+            settled = true
+            signal.removeEventListener("abort", onAbort)
+            resolve(value)
+          } catch (error) {
+            if (settled) return
+            settled = true
+            signal.removeEventListener("abort", onAbort)
+            reject(error)
+          }
         })
+        if (aborted) task.cancel(handle)
+      })
+    },
+    dialogs: {
+      anyOpen: () => Dialog.AnyOpen(),
+      confirm: spec => Dialog.ConfirmAsync(spec),
+      alert: spec => Dialog.AlertAsync(spec),
+      select: async spec => (await Dialog.SelectAsync(spec)) ?? undefined,
+      open: (id, data) => Dialog.Open(id, data),
+      close: () => Dialog.Close(),
+    },
+    async menu(spec) {
+      const items: MenuEntry[] = spec.items.map(item =>
+        "separator" in item
+          ? { kind: "separator" }
+          : {
+              kind: "item",
+              id: item.id,
+              title: item.label,
+              ...(item.icon !== undefined ? { icon: item.icon } : {}),
+              ...(item.disabled !== undefined ? { enabled: !item.disabled } : {}),
+            },
+      )
+      return (await Menu.OpenAsync({ anchorKey: spec.anchorKey, label: spec.label, items })) ?? undefined
+    },
+    toast(spec) {
+      const handle = Toast.Show(spec)
+      return { dismiss: () => handle.Dismiss() }
+    },
+    layout: {
+      openSettings: page => Layout.OpenSettings(page),
+      focus: key => Layout.Focus(key),
+    },
+    keybind: commandID => Commands.Keybind(commandID) ?? undefined,
+    system: {
+      randomID: () => System.RandomId(),
+      reveal(path) {
+        try {
+          System.Reveal(path)
+          return true
+        } catch {
+          return false
+        }
       },
-      diagnostics: () => ({ host: "Desktop", hostVersion: ctx.app.version, clientVersion: pluginVersion, feedbackRevision, composerEligible: adapter.eligible() }),
-    })
-    const serverData = (): Data | undefined => connection()?.server.data
-    createKeyed(serverData, data => {
-      client.invalidate()
-      onCleanup(data.on("config.updated", () => client.invalidate({ suppressAutomatic: true })))
-      onCleanup(data.on("plugin.updated", () => client.invalidate({ suppressAutomatic: true })))
-    })
-    createKeyed(() => session()?.key, () => client.invalidate(), { otherwise: () => client.invalidate() })
-    const stopSetup = registerSetupGUI(ctx, () => client.status())
-    ctx.add(Command, { id: "accept", title: "Accept prompt prediction", bind: "tab", editable: true, hidden: true, run: () => client.accept() ? undefined : false })
-    ctx.add(Command, { id: "request", title: "Predict next prompt", group: "Predictions", run: () => client.request() })
-    ctx.add(Command, { id: "request-shortcut", title: "Predict next prompt", bind: "alt+shift+p", editable: true, hidden: true, run: () => client.requestFromShortcut() })
-    ctx.add(Command, { id: "status", title: "Prediction status and preview", group: "Predictions", run: () => client.status() })
-    return () => { stopSetup(); client.dispose(); adapter.dispose() }
-  },
+      openPath(path) {
+        try {
+          return System.OpenPath(path)
+        } catch {
+          return false
+        }
+      },
+      reducedMotion: () => App.ReducedMotion(),
+      platform: App.Platform,
+    },
+    app: {
+      version: App.Version,
+      announce: message => App.Announce(message),
+    },
+    memory<T>(name: string, initial: T) {
+      const store = Store.Memory(name, initial)
+      return {
+        get: () => store.Get(),
+        set: (value: T) => store.Set(value),
+      }
+    },
+    signal() {
+      const s = ctx.CreateSignal()
+      return {
+        fire: () => s.Fire(),
+        version: () => s.Version(),
+      }
+    },
+    editor(initial) {
+      const ed = ctx.CreateEditor(initial)
+      const handle = {
+        text: () => ed.Text(),
+        set: (text: string) => ed.SetText(text),
+        onChange: (fn: (text: string) => void) => off(ed.Changed.Connect(fn)),
+      }
+      editors.set(handle, ed)
+      return handle
+    },
+    ui,
+  }
+}
+
+export default plugin.defineWindow(ctx => {
+  const host = createHost(ctx)
+  const app = startDesktopPlugin(host, {
+    command: spec => ctx.AddCommand(spec),
+    dialog: spec =>
+      ctx.AddDialog({
+        id: spec.id,
+        title: spec.title,
+        size: "large",
+        render: (_view, props) => spec.render(props.data ?? {}) as UiNode,
+      }),
+    page: spec =>
+      ctx.AddSettingsPage({
+        id: spec.id,
+        title: spec.title,
+        icon: spec.icon,
+        entries: spec.entries,
+        render: (view, props) =>
+          spec.render(view as unknown as Parameters<typeof spec.render>[0], props) as UiNode,
+      }),
+  })
+  ctx.Disposing.Connect(() => app.dispose())
 })

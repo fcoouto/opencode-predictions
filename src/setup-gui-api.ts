@@ -1,33 +1,67 @@
-import type { Plugin as GUIPlugin } from "@opencode/plugin/gui"
-import { Predictions } from "./rpc.ts"
-import type { ContextFileStatus, SetupAPI, SetupLocation, SetupSnapshot, SetupPreview, SaveResult } from "./setup.ts"
-import { abortable } from "./service.ts"
-import { readContextStatus, waitForSetupSnapshot } from "./setup.ts"
+import type { DesktopHost } from "./adapters/desktop-host.ts"
+import { callRpc } from "./adapters/desktop-rpc.ts"
+import { abortable } from "./abort.ts"
+import {
+  readContextStatus,
+  waitForSetupSnapshot,
+  type ContextFileStatus,
+  type SaveResult,
+  type SetupAPI,
+  type SetupPreview,
+  type SetupSnapshot,
+} from "./setup.ts"
 
-export function createGUISetupAPI(ctx: Pick<Parameters<GUIPlugin.Setup>[0], "servers">, target: { serverID: string; location: SetupLocation }): SetupAPI {
-  const pinned = { serverID: target.serverID, location: { ...target.location } }
-  const server = ctx.servers.get(pinned.serverID)
-  const client = server?.client
-  const selected = () => {
-    if (!client || ctx.servers.get(pinned.serverID)?.client !== client) throw new Error("This setup target changed. Reopen settings.")
-    return client.rpc(Predictions)
+const saveDeadlineMs = 12000
+const saveTimeoutSeconds = 12
+
+export function createGUISetupAPI(
+  host: DesktopHost,
+  target: { server: string; directory: string },
+): SetupAPI {
+  const pinned = { server: target.server, directory: target.directory }
+  const ensureServer = () => {
+    if (!host.servers.list().some(server => server.key === pinned.server)) {
+      throw new Error("This setup target changed. Reopen settings.")
+    }
   }
+
   return {
     async read(signal) {
-      const snapshot = await waitForSetupSnapshot(async signal => await selected().settingsV2({}, { location: pinned.location, signal }) as SetupSnapshot, signal)
-      selected()
+      const snapshot = await waitForSetupSnapshot(async waitSignal => {
+        ensureServer()
+        try {
+          return await callRpc<SetupSnapshot>(host, "settingsV2", {}, { ...pinned, signal: waitSignal })
+        } finally {
+          if (!waitSignal.aborted) ensureServer()
+        }
+      }, signal)
+      ensureServer()
       return snapshot
     },
-    preview: async (fields, signal) => await selected().previewSettings({ fields }, { location: pinned.location, signal }) as SetupPreview,
-    // A reply, or an old server's refusal, counts only while the pinned client is still the selected one.
-    contextStatus: async signal => await readContextStatus(async signal => {
-      try { return await selected().contextFileStatus({}, { location: pinned.location, signal }) as ContextFileStatus }
-      finally { selected() }
+    async preview(fields, signal) {
+      ensureServer()
+      const result = await callRpc<SetupPreview>(host, "previewSettings", { fields }, { ...pinned, signal })
+      ensureServer()
+      return result
+    },
+    // A reply, or an old server's refusal, counts only while the pinned server is still present.
+    contextStatus: async signal => await readContextStatus(async waitSignal => {
+      ensureServer()
+      try {
+        return await callRpc<ContextFileStatus>(host, "contextFileStatus", {}, { ...pinned, signal: waitSignal })
+      } finally {
+        if (!waitSignal.aborted) ensureServer()
+      }
     }, signal),
     async save(input, signal) {
-      const waiting = AbortSignal.any([signal, AbortSignal.timeout(12000)])
-      const result = await abortable(() => selected().saveSettings(input, { location: pinned.location, signal: waiting }), waiting) as SaveResult
-      selected()
+      signal.throwIfAborted()
+      ensureServer()
+      const waiting = AbortSignal.any([signal, AbortSignal.timeout(saveDeadlineMs)])
+      const result = await abortable(
+        () => callRpc<SaveResult>(host, "saveSettings", input, { ...pinned, signal: waiting, timeoutSeconds: saveTimeoutSeconds }),
+        waiting,
+      )
+      ensureServer()
       return result
     },
   }

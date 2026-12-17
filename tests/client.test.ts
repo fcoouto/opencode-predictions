@@ -4,9 +4,25 @@ import { startClient as createClient, type ClientState, type ClientHost } from "
 import { createService, type ServiceAPI, type Status } from "../src/service.ts"
 import { communicationText, type Communication } from "../src/controller.ts"
 
-function startClient(host: Omit<ClientHost, "scope" | "openStatus" | "show"> & { show(message: string): void }) {
-  return createClient({ ...host, scope: () => "local/project", openStatus() {}, show: notice => host.show(notice.message) })
+function startClient(host: Omit<ClientHost, "scope" | "openStatus" | "show" | "randomID"> & { show(message: string): void; randomID?: ClientHost["randomID"] }) {
+  return createClient({ randomID: () => crypto.randomUUID(), ...host, scope: () => "local/project", openStatus() {}, show: notice => host.show(notice.message) })
 }
+
+test("client uses the host request id", async () => {
+  const state: ClientState = { key: "session/2", sessionID: "ses_test", completion: 2, eligible: true, draft: "" }
+  const status: Status = { enabled: true, automatic: true, debug: false, timeoutMs: 8000, contextTurns: 3, version: "one", warnings: [] }
+  const ids: string[] = []
+  const client = startClient({
+    randomID: () => "fixed-id",
+    state: () => state, status: async () => status,
+    predict: async (_state, id) => { ids.push(id); return { text: "Run tests." } },
+    paint: text => !!text, insert: () => true, focus() {}, show() {},
+  })
+  try {
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(ids, ["fixed-id"])
+  } finally { client.dispose() }
+})
 
 test("config invalidation cancels work and suppresses this completion across versions but allows explicit and new turns", async () => {
   const state: ClientState = { key: "session/2", sessionID: "ses_test", completion: 2, eligible: true, draft: "" }
@@ -73,7 +89,7 @@ test("memory handoff suppresses current completion on remount even before initia
   const state: ClientState = { key: "session/2", sessionID: "ses_test", completion: 2, eligible: true, draft: "" }
   let calls = 0
   const host: ClientHost = {
-    memory: [memory, mutation => mutation(memory)], scope: () => "server/project", state: () => state,
+    memory: [memory, mutation => mutation(memory)], scope: () => "server/project", randomID: () => crypto.randomUUID(), state: () => state,
     status: async () => ({ enabled: true, automatic: true, debug: false, timeoutMs: 8000, contextTurns: 3, version: crypto.randomUUID(), warnings: [] }),
     predict: async () => { calls++; return { text: "Suggestion" } },
     paint: text => !!text, insert: () => true, focus() {}, show() {}, openStatus() {},
@@ -117,7 +133,7 @@ test("remount without a completed chat does not suppress the next newly complete
   const memory = { mounted: false, suppressed: [] as string[] }
   let state: ClientState | undefined, calls = 0
   const host: ClientHost = {
-    memory: [memory, mutation => mutation(memory)], scope: () => "server/project", state: () => state,
+    memory: [memory, mutation => mutation(memory)], scope: () => "server/project", randomID: () => crypto.randomUUID(), state: () => state,
     status: async () => ({ enabled: true, automatic: true, debug: false, timeoutMs: 8000, contextTurns: 3, version: "one", warnings: [] }),
     predict: async () => { calls++; return { text: "New turn" } },
     paint: text => !!text, insert: () => true, focus() {}, show() {}, openStatus() {},
@@ -153,7 +169,7 @@ test("duplicate settings invalidation permits one explicit fresh prediction with
     generate: async model => { generated.push(model.id); return JSON.stringify({ prompt: model.id === "a" ? "Original A." : "Fresh B." }) },
   }
   let service = createService(api, { models: "local/a", escalation: "manual" }, "/local")
-  const client = createClient({
+  const client = createClient({ randomID: () => crypto.randomUUID(),
     scope: () => "/local", state: () => state,
     status: signal => service.inspect(signal),
     predict: async (current, requestID, signal, _notice, manual, escalation) => {
@@ -197,7 +213,7 @@ test("duplicate settings invalidation permits one explicit fresh prediction with
       assert.equal(reasons.at(-1), "escalation_refreshed")
       assert.equal(message?.message, "No alternatives available.")
       assert.deepEqual(generated, ["a", "b"])
-      t.mock.timers.tick(1500)
+      t.mock.timers.tick(5000)
       assert.equal(ghost, "Fresh B.")
     }
     assert.equal(paintedAfterReload.includes("Original A."), false)
@@ -512,7 +528,7 @@ test("an aborted request cannot repaint a retained prediction in a new location 
   let finish!: (reply: { text: string }) => void
   const painted: { scope: string; text: string }[] = []
   const status: Status = { enabled: true, automatic: true, debug: false, timeoutMs: 8000, contextTurns: 3, version: "one", warnings: [] }
-  const client = createClient({ scope: () => scope, state: () => state, status: async () => status, predict: async current => { predictions++; return current.sessionID === "ses_second" ? new Promise(resolve => { finish = resolve }) : { text: "Private first-chat prediction" } }, paint: text => { if (text) painted.push({ scope, text }); return !!text }, insert: text => { state.draft = text; return true }, focus() {}, show() {}, openStatus() {} })
+  const client = createClient({ randomID: () => crypto.randomUUID(), scope: () => scope, state: () => state, status: async () => status, predict: async current => { predictions++; return current.sessionID === "ses_second" ? new Promise(resolve => { finish = resolve }) : { text: "Private first-chat prediction" } }, paint: text => { if (text) painted.push({ scope, text }); return !!text }, insert: text => { state.draft = text; return true }, focus() {}, show() {}, openStatus() {} })
   try {
     await new Promise(resolve => setImmediate(resolve))
     assert.equal(client.accept(), true)
@@ -549,7 +565,7 @@ test("manual escalation renders non-accepting communication and stale callbacks 
   let calls = 0
   const tokens: (string | undefined)[] = []
   const inserted: string[] = []
-  const client = createClient({
+  const client = createClient({ randomID: () => crypto.randomUUID(),
     scope: () => "/project", state: () => state,
     status: async () => ({ enabled: true, automatic: true, escalation: "manual", debug: false, timeoutMs: 8000, contextTurns: 3, version: "one", warnings: [] }),
     predict: async (_state, _id, _signal, _notice, manual, token) => {
@@ -588,7 +604,7 @@ test("queued escalation is cancelled by config changes or typing, never converte
     let hold = false
     let resolve!: (status: Status) => void
     const status: Status = { enabled: true, automatic: false, escalation: "manual", debug: false, timeoutMs: 8000, contextTurns: 3, version: "one", warnings: [] }
-    const client = createClient({
+    const client = createClient({ randomID: () => crypto.randomUUID(),
       scope: () => "/project", state: () => ({ key: "one", sessionID: "ses_one", completion: 2, eligible: true, draft }),
       status: async () => { if (hold) { hold = false; return new Promise(done => { resolve = done }) } return status },
       predict: async () => { calls++; return { reason: "no_suggestion", escalation: { token: "next", group: 2, model: { providerID: "paid", id: "model" }, name: "Next model" } } },
@@ -619,7 +635,7 @@ test("alternative shortcut withdraws text before readiness and restores adoption
   let ghost: string | undefined
   let message: any
   let calls = 0
-  const client = createClient({
+  const client = createClient({ randomID: () => crypto.randomUUID(),
     scope: () => "/project", state: () => state,
     status: async () => hold ? new Promise(resolve => { ready = resolve }) : status,
     predict: async (_state, _id, _signal, _notice, _manual, token) => {
@@ -658,7 +674,7 @@ test("exhausted local authority can refresh without generation when an untried m
   let ghost: string | undefined
   const tokens: (string | undefined)[] = []
   const offer = { token: "recovered", group: 1, model: { providerID: "local", id: "b" }, name: "Recovered model" }
-  const client = createClient({
+  const client = createClient({ randomID: () => crypto.randomUUID(),
     scope: () => "/project", state: () => ({ key: "one", sessionID: "ses_one", completion: 2, eligible: true, draft: "" }),
     status: async () => ({ enabled: true, automatic: false, escalation: "manual", debug: false, timeoutMs: 8000, contextTurns: 3, version: "one", warnings: [] }),
     predict: async (_state, _id, _signal, _notice, _manual, token) => {
@@ -686,7 +702,7 @@ test("failure communication shows cause and recovery but never a next-model hint
   for (const reason of ["generation_failed", "timeout", "service_unavailable", "escalation_refreshed"]) {
     let message: Communication | undefined
     const notices: string[] = []
-    const client = createClient({
+    const client = createClient({ randomID: () => crypto.randomUUID(),
       scope: () => "/project", state: () => ({ key: "one", sessionID: "ses_one", completion: 2, eligible: true, draft: "" }),
       status: async () => ({ enabled: true, automatic: true, escalation: "manual", debug: false, timeoutMs: 8000, contextTurns: 3, version: "one", warnings: [] }),
       predict: async () => ({ reason, ...(reason === "generation_failed" ? { notice: { code: reason, severity: "error" as const, title: "Provider authentication failed.", message: "Reconnect the provider, then reload the server plugin." } } : {}), escalation: { token: "next", group: 1, model: { providerID: "local", id: "b" }, name: "Second Model" } }),
@@ -716,7 +732,7 @@ test("failure communication shows cause and recovery but never a next-model hint
 
 test("missing context shows usable recovery instead of denying an existing completed reply", async () => {
   let message: Communication | undefined
-  const client = createClient({
+  const client = createClient({ randomID: () => crypto.randomUUID(),
     scope: () => "/project", state: () => ({ key: "one", sessionID: "ses_one", completion: 2, eligible: true, draft: "" }),
     status: async () => ({ enabled: true, automatic: true, escalation: "manual", debug: false, timeoutMs: 8000, contextTurns: 3, version: "one", warnings: [] }),
     predict: async () => ({ reason: "context_unavailable", escalation: { token: "next", group: 1, model: { providerID: "local", id: "b" }, name: "Second Model" } }),
@@ -735,7 +751,7 @@ test("live fallback progress names actual model, preserves prefix, and ignores s
   let message: Communication | undefined
   let progress!: Parameters<ClientHost["predict"]>[3]
   const shown: string[] = []
-  const client = createClient({
+  const client = createClient({ randomID: () => crypto.randomUUID(),
     scope: () => "/project", state: () => ({ key: "one", sessionID: "ses_one", completion: 2, eligible: true, draft }),
     status: async () => ({ enabled: true, automatic: true, escalation: "manual", debug: false, timeoutMs: 8000, contextTurns: 3, version: "one", warnings: [], feedbackRevision: 1 }),
     predict: async (_state, _id, _signal, notice) => { progress = notice; return new Promise(() => {}) },
@@ -761,7 +777,7 @@ test("live fallback progress names actual model, preserves prefix, and ignores s
 test("a multi-model alternative is not cut off by the old single-model client deadline", async () => {
   let calls = 0
   let ghost: string | undefined
-  const client = createClient({
+  const client = createClient({ randomID: () => crypto.randomUUID(),
     scope: () => "/project", state: () => ({ key: "one", sessionID: "ses_one", completion: 2, eligible: true, draft: "" }),
     status: async () => ({ enabled: true, automatic: false, escalation: "manual", debug: false, timeoutMs: 20, contextTurns: 3, version: "one", warnings: [], candidates: ["a", "b", "c"].map(id => ({ providerID: "local", id, name: id, state: "ready" as const })) }),
     predict: async () => {
@@ -783,7 +799,7 @@ test("a multi-model alternative is not cut off by the old single-model client de
 test("progress from a settled request cannot rename the next alternative", async () => {
   const callbacks: Parameters<ClientHost["predict"]>[3][] = []
   let message: Communication | undefined
-  const client = createClient({
+  const client = createClient({ randomID: () => crypto.randomUUID(),
     scope: () => "/project", state: () => ({ key: "one", sessionID: "ses_one", completion: 2, eligible: true, draft: "" }),
     status: async () => ({ enabled: true, automatic: true, escalation: "manual", debug: false, timeoutMs: 8000, contextTurns: 3, version: "one", warnings: [] }),
     predict: async (_state, _id, _signal, notice) => {
@@ -805,7 +821,7 @@ test("progress from a settled request cannot rename the next alternative", async
 test("legacy metadata refresh cannot create abstention guidance", async () => {
   let calls = 0
   let message: Communication | undefined
-  const client = createClient({
+  const client = createClient({ randomID: () => crypto.randomUUID(),
     scope: () => "/project", state: () => ({ key: "one", sessionID: "ses_one", completion: 2, eligible: true, draft: "" }),
     status: async () => ({ enabled: true, automatic: false, escalation: "manual", debug: false, timeoutMs: 8000, contextTurns: 3, version: "one", warnings: [] }),
     predict: async () => ++calls === 1 ? { reason: "no_suggestion", modelName: "First" } : { reason: "no_suggestion", escalation: { token: "next", group: 1, model: { providerID: "local", id: "b" }, name: "Second" } },
@@ -825,7 +841,7 @@ test("timed-out readiness restores the original and does not generate an alterna
   let hold = false
   let ghost: string | undefined
   let calls = 0
-  const client = createClient({
+  const client = createClient({ randomID: () => crypto.randomUUID(),
     scope: () => "/project", state: () => ({ key: "one", sessionID: "ses_one", completion: 2, eligible: true, draft: "" }),
     status: async () => hold ? new Promise(() => {}) : { enabled: true, automatic: false, escalation: "manual", timeoutMs: 20, contextTurns: 3, debug: false, warnings: [], version: "one" },
     predict: async () => { calls++; return { text: "Original.", escalation: { token: "next", group: 1, model: { providerID: "local", id: "b" }, name: "Second" } } },
@@ -850,7 +866,7 @@ test("typing observed between polls revokes spent authority before a continuatio
   let draft = ""
   let finish!: (reply: any) => void
   const tokens: (string | undefined)[] = []
-  const client = createClient({
+  const client = createClient({ randomID: () => crypto.randomUUID(),
     scope: () => "/project", state: () => ({ key: "one", sessionID: "ses_one", completion: 2, eligible: true, draft }),
     status: async () => ({ enabled: true, automatic: false, escalation: "manual", timeoutMs: 8000, contextTurns: 3, debug: false, warnings: [], version: "one" }),
     predict: async (_state, _id, _signal, _notice, _manual, token) => {

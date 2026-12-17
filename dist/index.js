@@ -331,7 +331,7 @@ function resolveModels(selectors, catalog) {
 // package.json
 var package_default = {
   name: "opencode-predictions",
-  version: "0.5.0",
+  version: "0.6.0",
   description: "OpenCode plugin for AI next-prompt suggestions: ghost-text prompt autocomplete in OpenCode Desktop and the CLI. Press Tab to accept.",
   type: "module",
   license: "MIT",
@@ -347,17 +347,16 @@ var package_default = {
   exports: {
     ".": "./dist/index.js",
     "./tui": "./dist/tui.js",
-    "./gui-experimental": "./dist/gui-experimental.cjs",
+    "./gui-experimental": "./dist/gui/plugin.toml",
     "./rpc": "./dist/rpc.js"
   },
   bin: { "opencode-predictions-pilot": "./dist/pilot.js" },
   scripts: {
     test: "node --test tests/*.test.ts",
-    typecheck: "tsc --noEmit",
+    typecheck: "tsc --noEmit && tsc --noEmit -p tsconfig.desktop.json",
     bundle: "node scripts/build.mjs",
     pilot: "node src/pilot.ts",
     "test:host:server": "node --test tests/host/server.test.ts",
-    "test:host:desktop": "node --test tests/host/desktop.test.ts",
     "test:host:terminal": "node --test tests/host/terminal.test.ts",
     "test:host:git": "node --test tests/host/git.test.ts",
     "test:package": "node --test tests/package.test.mjs",
@@ -370,11 +369,9 @@ var package_default = {
     "@opentui/core": "0.8.4",
     "@types/node": "26.6.6",
     esbuild: "0.27.0",
-    playwright: "1.65.0",
+    "opencode-gui-types": "npm:@opencode/plugin@2.6.0",
     "solid-js": "1.9.19",
-    typescript: "5.9.3",
-    vite: "7.3.8",
-    "vite-plugin-solid": "2.11.16"
+    typescript: "5.9.3"
   }
 };
 
@@ -491,7 +488,7 @@ function appendGitHubContext(prompt, sources) {
   return selected.length ? prompt + label + JSON.stringify(selected) : prompt;
 }
 
-// src/service.ts
+// src/abort.ts
 async function abortable(work, signal) {
   signal.throwIfAborted();
   let onAbort = () => {
@@ -506,6 +503,8 @@ async function abortable(work, signal) {
     signal.removeEventListener("abort", onAbort);
   }
 }
+
+// src/service.ts
 function failurePolicy(error) {
   const value = error && typeof error === "object" ? error : {};
   const message = typeof value.message === "string" ? value.message.slice(0, 1e3) : "";

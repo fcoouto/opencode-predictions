@@ -1,11 +1,16 @@
 import metadata from "../package.json" with { type: "json" }
-import type { Status } from "./service.ts"
+import type { ModelRef } from "./options.ts"
+import type { Candidate } from "./models.ts"
 
 export const pluginVersion = metadata.version
 export const feedbackRevision = 1
 // Configuration problems that Predictions Setup can fix; runtime failures keep the status action.
 export const configurationNotice = (notice: { code: string }) => ["models_required", "invalid_options"].includes(notice.code)
 export type Notice = { code: string; severity: "info" | "warning" | "error"; title: string; message: string; persistent?: boolean }
+export type EscalationOffer = { token: string; group: number; model: ModelRef; name: string }
+export type Reply = { text?: string; reason?: string; notice?: Notice; escalation?: EscalationOffer; modelName?: string }
+export type QueueEntry = Candidate & { state: "ready" | "cooling" | "blocked"; reason?: string; retryAt?: number }
+export type Status = { enabled: boolean; models?: string; contextFile?: string; includeGithubPRContext?: boolean; candidates?: QueueEntry[]; groups?: { selectors: string; candidates: QueueEntry[] }[]; automatic: boolean; escalation?: "off" | "manual" | "automatic"; debug: boolean; timeoutMs: number; contextTurns: number; version: string; warnings: string[]; reason?: string; lastOutcome?: string; lastLatencyMs?: number; pluginVersion?: string; feedbackRevision?: number }
 export type StatusView = { summary: string; details: string }
 
 export function reasonNotice(reason: string | undefined): Notice | undefined {

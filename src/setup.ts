@@ -1,7 +1,16 @@
 import { parseOptions, type Options } from "./options.ts"
 import type { Candidate, CatalogModel } from "./models.ts"
-import { abortable } from "./service.ts"
+import { abortable } from "./abort.ts"
 import { applyPreferenceChange, resolvePreferences } from "./preferences.ts"
+
+// Psychoscript has no structuredClone. Keep keys whose value is undefined: that is how a removal is staged.
+function clonePlain<T>(value: T): T {
+  if (Array.isArray(value)) return value.map(item => clonePlain(item)) as T
+  if (value && typeof value === "object" && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)) {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, clonePlain(item)])) as T
+  }
+  return value
+}
 
 // Setup RPC must not let clients select files for the server to read and send to providers.
 export const settingKeys = ["models", "enabled", "automatic", "escalation", "timeoutMs", "contextTurns", "debug", "includeGithubPRContext"] as const
@@ -101,7 +110,7 @@ export function createSetupEditor(api: SetupAPI, changed: () => void) {
   }
   const adopt = (incoming: SetupSnapshot) => {
     const snapshot = displayed(incoming)
-    state.snapshot = structuredClone(snapshot); state.fields = structuredClone(snapshot.fields)
+    state.snapshot = clonePlain(snapshot); state.fields = clonePlain(snapshot.fields)
     state.reset = []; state.origins = { ...snapshot.origins }
     state.issues = [...snapshot.issues]; state.dirty = false; groups()
   }
@@ -179,7 +188,7 @@ export function createSetupEditor(api: SetupAPI, changed: () => void) {
       if (lifetime.signal.aborted || state.loading || state.saving || !state.snapshot) return
       validateSettings(fields)
       state.reset = state.reset.filter(key => !Object.hasOwn(fields, key))
-      resetPreview(); state.fields = { ...state.fields, ...structuredClone(fields) }; state.lastSave = undefined; update()
+      resetPreview(); state.fields = { ...state.fields, ...clonePlain(fields) }; state.lastSave = undefined; update()
     },
     resetPreferences() {
       if (lifetime.signal.aborted || state.loading || state.saving || !state.snapshot?.writable) return
@@ -199,7 +208,7 @@ export function createSetupEditor(api: SetupAPI, changed: () => void) {
       const signal = AbortSignal.any([abort.signal, lifetime.signal])
       state.previewing = true; state.previewError = undefined; notify()
       try {
-        const result = await abortable(() => api.preview(structuredClone(state.fields), signal), signal)
+        const result = await abortable(() => api.preview(clonePlain(state.fields), signal), signal)
         if (revision !== generation || signal.aborted) return
         state.preview = result; state.issues = result.issues
       } catch { if (revision === generation && !signal.aborted) state.previewError = "Model preview is unavailable." }
@@ -228,7 +237,7 @@ export function createSetupEditor(api: SetupAPI, changed: () => void) {
       }
       resetPreview()
       const before = state.snapshot
-      const expected = structuredClone(state.fields)
+      const expected = clonePlain(state.fields)
       const patch = changedFields(before.fields, expected)
       for (const key of state.reset) delete patch[key]
       const removeModels = Object.hasOwn(patch, "models") && patch.models === undefined
