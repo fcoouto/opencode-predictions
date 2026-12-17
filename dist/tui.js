@@ -213,51 +213,32 @@ function createTerminalAdapter(renderer, reducedMotion = () => false) {
   };
 }
 
-// src/options.ts
-var defaultTimeoutMs = 3e4;
-function parseOptions(input = {}) {
-  if (!input || typeof input !== "object" || Array.isArray(input)) return { ok: false, reason: "Plugin options must be an object", warnings: [] };
-  const raw = input;
-  const fields = ["enabled", "models", "contextFile", "includeGithubPRContext", "timeoutMs", "contextTurns", "automatic", "debug", "escalation"];
-  const warnings = Object.keys(raw).filter((key) => !fields.includes(key)).map((key) => `Unknown option ignored: ${key}`);
-  const invalid = (reason) => ({ ok: false, reason, warnings });
-  const contextFile = raw.contextFile;
-  if (contextFile !== void 0 && (typeof contextFile !== "string" || !/^(?:\/|~\/|[A-Za-z]:[\\/]|\\\\)/.test(contextFile) || /[\x00-\x1F\x7F-\x9F]/u.test(contextFile))) return invalid("contextFile must be an absolute path or start with ~/");
-  for (const name of ["enabled", "automatic", "debug", "includeGithubPRContext"]) {
-    if (raw[name] !== void 0 && typeof raw[name] !== "boolean") return invalid(`${name} must be a boolean`);
+// src/abort.ts
+async function abortable(work, signal) {
+  signal.throwIfAborted();
+  let onAbort = () => {
+  };
+  try {
+    const aborted = new Promise((_, reject) => {
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    return await Promise.race([work(), aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
   }
-  const timeoutMs = raw.timeoutMs ?? defaultTimeoutMs;
-  const escalation2 = raw.escalation === void 0 ? "manual" : raw.escalation;
-  if (escalation2 !== "off" && escalation2 !== "manual" && escalation2 !== "automatic") return invalid('escalation must be "off", "manual", or "automatic"');
-  const contextTurns = raw.contextTurns ?? 3;
-  if (typeof timeoutMs !== "number" || !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647) return invalid("timeoutMs must be a positive integer within the timer limit");
-  if (typeof contextTurns !== "number" || !Number.isInteger(contextTurns) || contextTurns < 1 || contextTurns > 5) return invalid("contextTurns must be an integer from 1 to 5");
-  const models = [];
-  if (raw.models !== void 0) {
-    const groups = typeof raw.models === "string" ? [raw.models] : raw.models;
-    if (!Array.isArray(groups) || !groups.length) return invalid("models must be selector text or a nonempty array of selector groups");
-    for (const group of groups) {
-      const selectors = typeof group === "string" ? [group] : group;
-      if (!Array.isArray(selectors) || !selectors.length || selectors.some((selector) => typeof selector !== "string")) return invalid("each models group must be selector text or a nonempty array of selector text");
-      const text = selectors.join(", ");
-      for (const entry of text.split(",")) {
-        const [selector, variant, extra] = entry.trim().split("#");
-        const slash = selector.indexOf("/");
-        if (slash <= 0 || !selector.slice(slash + 1).trim() || /\s/.test(selector.slice(0, slash)) || variant === "" || variant !== void 0 && /\s/.test(variant) || extra !== void 0) return invalid("models must contain provider/model-pattern selectors with optional #variant");
-      }
-      models.push(text.trim());
-    }
-  }
-  return { ok: true, value: { enabled: raw.enabled ?? true, ...raw.models === void 0 ? {} : { models }, ...contextFile === void 0 ? {} : { contextFile }, includeGithubPRContext: raw.includeGithubPRContext ?? false, timeoutMs, contextTurns, automatic: raw.automatic ?? true, debug: raw.debug ?? false, escalation: escalation2 }, warnings };
 }
 
-// src/predict.ts
-var encoder = new TextEncoder();
+// src/log.ts
+var prefix = "[opencode-predictions]";
+function log(show, message) {
+  show(message.startsWith(prefix) ? message : `${prefix} ${message}`);
+}
 
 // package.json
 var package_default = {
   name: "opencode-predictions",
-  version: "0.5.0",
+  version: "0.6.0",
   description: "OpenCode plugin for AI next-prompt suggestions: ghost-text prompt autocomplete in OpenCode Desktop and the CLI. Press Tab to accept.",
   type: "module",
   license: "MIT",
@@ -273,17 +254,16 @@ var package_default = {
   exports: {
     ".": "./dist/index.js",
     "./tui": "./dist/tui.js",
-    "./gui-experimental": "./dist/gui-experimental.cjs",
+    "./gui-experimental": "./dist/gui/plugin.toml",
     "./rpc": "./dist/rpc.js"
   },
   bin: { "opencode-predictions-pilot": "./dist/pilot.js" },
   scripts: {
     test: "node --test tests/*.test.ts",
-    typecheck: "tsc --noEmit",
+    typecheck: "tsc --noEmit && tsc --noEmit -p tsconfig.desktop.json",
     bundle: "node scripts/build.mjs",
     pilot: "node src/pilot.ts",
     "test:host:server": "node --test tests/host/server.test.ts",
-    "test:host:desktop": "node --test tests/host/desktop.test.ts",
     "test:host:terminal": "node --test tests/host/terminal.test.ts",
     "test:host:git": "node --test tests/host/git.test.ts",
     "test:package": "node --test tests/package.test.mjs",
@@ -296,11 +276,9 @@ var package_default = {
     "@opentui/core": "0.8.4",
     "@types/node": "26.6.6",
     esbuild: "0.27.0",
-    playwright: "1.65.0",
+    "opencode-gui-types": "npm:@opencode/plugin@2.6.0",
     "solid-js": "1.9.19",
-    typescript: "5.9.3",
-    vite: "7.3.8",
-    "vite-plugin-solid": "2.11.16"
+    typescript: "5.9.3"
   }
 };
 
@@ -379,29 +357,42 @@ function formatStatus(status, details) {
   return { summary: lines.join("\n"), details: technical.join("\n") };
 }
 
-// src/github-prompt.ts
-var encoder2 = new TextEncoder();
-
-// src/service.ts
-async function abortable(work, signal) {
-  signal.throwIfAborted();
-  let onAbort = () => {
-  };
-  try {
-    const aborted = new Promise((_, reject) => {
-      onAbort = () => reject(signal.reason);
-      signal.addEventListener("abort", onAbort, { once: true });
-    });
-    return await Promise.race([work(), aborted]);
-  } finally {
-    signal.removeEventListener("abort", onAbort);
+// src/options.ts
+var defaultTimeoutMs = 3e4;
+function parseOptions(input = {}) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return { ok: false, reason: "Plugin options must be an object", warnings: [] };
+  const raw = input;
+  const fields = ["enabled", "models", "contextFile", "includeGithubPRContext", "timeoutMs", "contextTurns", "automatic", "debug", "escalation"];
+  const warnings = Object.keys(raw).filter((key) => !fields.includes(key)).map((key) => `Unknown option ignored: ${key}`);
+  const invalid = (reason) => ({ ok: false, reason, warnings });
+  const contextFile = raw.contextFile;
+  if (contextFile !== void 0 && (typeof contextFile !== "string" || !/^(?:\/|~\/|[A-Za-z]:[\\/]|\\\\)/.test(contextFile) || /[\x00-\x1F\x7F-\x9F]/u.test(contextFile))) return invalid("contextFile must be an absolute path or start with ~/");
+  for (const name of ["enabled", "automatic", "debug", "includeGithubPRContext"]) {
+    if (raw[name] !== void 0 && typeof raw[name] !== "boolean") return invalid(`${name} must be a boolean`);
   }
-}
-
-// src/log.ts
-var prefix = "[opencode-predictions]";
-function log(show, message) {
-  show(message.startsWith(prefix) ? message : `${prefix} ${message}`);
+  const timeoutMs = raw.timeoutMs ?? defaultTimeoutMs;
+  const escalation2 = raw.escalation === void 0 ? "manual" : raw.escalation;
+  if (escalation2 !== "off" && escalation2 !== "manual" && escalation2 !== "automatic") return invalid('escalation must be "off", "manual", or "automatic"');
+  const contextTurns = raw.contextTurns ?? 3;
+  if (typeof timeoutMs !== "number" || !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647) return invalid("timeoutMs must be a positive integer within the timer limit");
+  if (typeof contextTurns !== "number" || !Number.isInteger(contextTurns) || contextTurns < 1 || contextTurns > 5) return invalid("contextTurns must be an integer from 1 to 5");
+  const models = [];
+  if (raw.models !== void 0) {
+    const groups = typeof raw.models === "string" ? [raw.models] : raw.models;
+    if (!Array.isArray(groups) || !groups.length) return invalid("models must be selector text or a nonempty array of selector groups");
+    for (const group of groups) {
+      const selectors = typeof group === "string" ? [group] : group;
+      if (!Array.isArray(selectors) || !selectors.length || selectors.some((selector) => typeof selector !== "string")) return invalid("each models group must be selector text or a nonempty array of selector text");
+      const text = selectors.join(", ");
+      for (const entry of text.split(",")) {
+        const [selector, variant, extra] = entry.trim().split("#");
+        const slash = selector.indexOf("/");
+        if (slash <= 0 || !selector.slice(slash + 1).trim() || /\s/.test(selector.slice(0, slash)) || variant === "" || variant !== void 0 && /\s/.test(variant) || extra !== void 0) return invalid("models must contain provider/model-pattern selectors with optional #variant");
+      }
+      models.push(text.trim());
+    }
+  }
+  return { ok: true, value: { enabled: raw.enabled ?? true, ...raw.models === void 0 ? {} : { models }, ...contextFile === void 0 ? {} : { contextFile }, includeGithubPRContext: raw.includeGithubPRContext ?? false, timeoutMs, contextTurns, automatic: raw.automatic ?? true, debug: raw.debug ?? false, escalation: escalation2 }, warnings };
 }
 
 // src/client.ts
@@ -539,7 +530,7 @@ function startClient(host) {
       try {
         let reply;
         try {
-          reply = await abortable(() => host.predict(state, crypto.randomUUID(), requestSignal, (message, notice3, modelName) => {
+          reply = await abortable(() => host.predict(state, host.randomID(), requestSignal, (message, notice3, modelName) => {
             if (predicting !== flight || !live() || requestSignal.aborted) return;
             if (modelName) {
               renew();
@@ -945,6 +936,13 @@ function resolvePreferences(overrides, contextFile) {
 }
 
 // src/setup.ts
+function clonePlain(value) {
+  if (Array.isArray(value)) return value.map((item) => clonePlain(item));
+  if (value && typeof value === "object" && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)) {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, clonePlain(item)]));
+  }
+  return value;
+}
 var settingKeys = ["models", "enabled", "automatic", "escalation", "timeoutMs", "contextTurns", "debug", "includeGithubPRContext"];
 async function waitForSetupSnapshot(read, signal) {
   const waiting = AbortSignal.any([signal, AbortSignal.timeout(2e3)]);
@@ -1024,8 +1022,8 @@ function createSetupEditor(api, changed) {
   };
   const adopt = (incoming) => {
     const snapshot = displayed(incoming);
-    state.snapshot = structuredClone(snapshot);
-    state.fields = structuredClone(snapshot.fields);
+    state.snapshot = clonePlain(snapshot);
+    state.fields = clonePlain(snapshot.fields);
     state.reset = [];
     state.origins = { ...snapshot.origins };
     state.issues = [...snapshot.issues];
@@ -1125,7 +1123,7 @@ function createSetupEditor(api, changed) {
       validateSettings(fields);
       state.reset = state.reset.filter((key) => !Object.hasOwn(fields, key));
       resetPreview();
-      state.fields = { ...state.fields, ...structuredClone(fields) };
+      state.fields = { ...state.fields, ...clonePlain(fields) };
       state.lastSave = void 0;
       update();
     },
@@ -1151,7 +1149,7 @@ function createSetupEditor(api, changed) {
       state.previewError = void 0;
       notify();
       try {
-        const result = await abortable(() => api.preview(structuredClone(state.fields), signal), signal);
+        const result = await abortable(() => api.preview(clonePlain(state.fields), signal), signal);
         if (revision !== generation || signal.aborted) return;
         state.preview = result;
         state.issues = result.issues;
@@ -1188,7 +1186,7 @@ function createSetupEditor(api, changed) {
       }
       resetPreview();
       const before = state.snapshot;
-      const expected = structuredClone(state.fields);
+      const expected = clonePlain(state.fields);
       const patch = changedFields(before.fields, expected);
       for (const key of state.reset) delete patch[key];
       const removeModels = Object.hasOwn(patch, "models") && patch.models === void 0;
@@ -1278,6 +1276,12 @@ function changedFields(original, draft) {
   return Object.fromEntries(settingKeys.filter((key) => Object.hasOwn(draft, key) && JSON.stringify(original[key]) !== JSON.stringify(draft[key])).map((key) => [key, draft[key]]));
 }
 
+// src/predict.ts
+var encoder = new TextEncoder();
+
+// src/github-prompt.ts
+var encoder2 = new TextEncoder();
+
 // src/setup-tui-api.ts
 function createTUISetupAPI(ctx, location) {
   const client = ctx.client, pinned = { ...location };
@@ -1321,7 +1325,9 @@ var setupText = {
   order: "Groups run top to bottom. A later group is tried when every model above it fails. With Escalation set to Automatically, another model is also tried once after no suggestion. Within a group, entry order sets the first preference and runtime ranking can reorder it.",
   cost: "Match counts check model names only and send no conversation. Predictions use provider quota and may incur charges; a model's name does not mean it is free.",
   escalation: "Errors always fall back to the next model automatically. Escalation only controls what happens when a model gives no suggestion.",
-  disabled: "Controls stay editable while predictions are off; changes apply when you turn them on."
+  disabled: "Controls stay editable while predictions are off; changes apply when you turn them on.",
+  // Toast title for a settings action that failed. No 0.5.0 string fits a generic failure.
+  actionFailed: "Could not complete that action. Try again."
 };
 var setupTUIText = {
   scope: setupText.scope,
@@ -1802,6 +1808,7 @@ var tui_default = Plugin.define({
         const value = location();
         return value ? JSON.stringify(value) : void 0;
       },
+      randomID: () => crypto.randomUUID(),
       state: () => {
         const value = session();
         if (!value || value.parentID || ctx.data.session.status(value.id) !== "idle" || value.outcome === "interrupted") return;

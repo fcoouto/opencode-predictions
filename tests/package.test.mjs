@@ -55,7 +55,7 @@ test("desktop part is a Psychoscript manifest with one CommonJS file", async () 
   assert.equal(manifest.id, "opencode-predictions")
   assert.equal(manifest.name, "Predictions")
   assert.equal(manifest.version, pkg.version)
-  assert.equal(manifest.contract, "1.15")
+  assert.equal(manifest.contract, "1.15", "lowest contract minor with every used API (highest Since note); see scripts/build.mjs")
   assert.deepEqual(manifest.capabilities, ["server-write"])
   assert.equal(typeof manifest.description, "string")
   assert.ok(manifest.description.length > 0)
@@ -77,6 +77,8 @@ test("desktop part is a Psychoscript manifest with one CommonJS file", async () 
         if (prop.items?.enum) assert.ok(prop.items.enum.includes(item), `${key} item ${item} must be in enum`)
         if (prop.items?.pattern) assert.match(item, new RegExp(prop.items.pattern))
       }
+    } else {
+      assert.fail(`${key} has schema type ${JSON.stringify(prop.type)}, which this test does not check; add a branch before relying on it`)
     }
   }
 
