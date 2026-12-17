@@ -612,7 +612,7 @@ function createDesktopAdapter(host) {
   };
   const clear = () => {
     if (shown) {
-      const kind = shown.kind;
+      const kind = shown.kind === "status" ? "hint" : shown.kind;
       shown = void 0;
       host.composer.ghost(void 0, kind);
     }
@@ -690,7 +690,7 @@ function createDesktopAdapter(host) {
       const label = value.activity ? value.activity.kind === "alternative" ? `Requesting prediction from ${value.activity.name}.` : "Requesting prediction." : text;
       if (shown?.kind === "status" && shown.text === text && shown.label === label) return;
       shown = { kind: "status", text, label };
-      host.composer.ghost(text, "status");
+      host.composer.ghost(text, "hint");
       announce(label);
     },
     canAccept() {

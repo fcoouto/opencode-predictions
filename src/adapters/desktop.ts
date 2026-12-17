@@ -47,7 +47,7 @@ export function createDesktopAdapter(host: DesktopHost): {
 
   const clear = () => {
     if (shown) {
-      const kind: GhostKind = shown.kind
+      const kind: GhostKind = shown.kind === "status" ? "hint" : shown.kind
       shown = undefined
       host.composer.ghost(undefined, kind)
     }
@@ -140,7 +140,8 @@ export function createDesktopAdapter(host: DesktopHost): {
         : text
       if (shown?.kind === "status" && shown.text === text && shown.label === label) return
       shown = { kind: "status", text, label }
-      host.composer.ghost(text, "status")
+      // Desktop draws "status" ghosts brighter than the placeholder; "hint" matches it.
+      host.composer.ghost(text, "hint")
       announce(label)
     },
     canAccept(): boolean {

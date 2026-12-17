@@ -104,7 +104,7 @@ test("tab passes through for hint and status ghosts", () => {
   adapter.communicate({ message: "", activity: { kind: "initial" } })
   assert.equal(adapter.canAccept(), false)
   assert.equal(adapter.paint(undefined), false)
-  assert.equal(host.calls.ghost.at(-1)?.[1], "status")
+  assert.equal(host.calls.ghost.at(-1)?.[1], "hint")
 
   adapter.communicate({
     message: "No prediction.",
@@ -224,7 +224,7 @@ test("status changes are announced", () => {
   ])
 
   adapter.communicate(undefined)
-  assert.deepEqual(host.calls.ghost.at(-1), [undefined, "status"])
+  assert.deepEqual(host.calls.ghost.at(-1), [undefined, "hint"])
 
   adapter.dispose()
 })
@@ -269,7 +269,7 @@ test("activity shows the dot meter without the U+FFFB prefix and animates", () =
   const frame = /^(\u26AB\uFE0E\u26AA\uFE0E\u26AA\uFE0E|\u26AA\uFE0E\u26AB\uFE0E\u26AA\uFE0E|\u26AA\uFE0E\u26AA\uFE0E\u26AB\uFE0E)/
   adapter.communicate({ message: "", activity: { kind: "initial" } })
   const [initial, kind] = host.calls.ghost.at(-1)!
-  assert.equal(kind, "status")
+  assert.equal(kind, "hint")
   assert.match(initial!, new RegExp(frame.source + "$"))
   assert.equal(initial!.includes("\uFFFB"), false)
   adapter.communicate({ message: "", activity: { kind: "alternative", name: "Next model" } })
@@ -283,30 +283,30 @@ test("status communication uses the status kind and reduced-motion text", () => 
 
   const initial: Communication = { message: "", activity: { kind: "initial" } }
   macAdapter.communicate(initial)
-  assert.deepEqual(macHost.calls.ghost.at(-1), ["…", "status"])
+  assert.deepEqual(macHost.calls.ghost.at(-1), ["…", "hint"])
 
   const alternative: Communication = { message: "", activity: { kind: "alternative", name: "Next model" } }
   macAdapter.communicate(alternative)
-  assert.deepEqual(macHost.calls.ghost.at(-1), ["… Next model", "status"])
+  assert.deepEqual(macHost.calls.ghost.at(-1), ["… Next model", "hint"])
 
   const abstention: Communication = {
     message: "[First Model] provided no prediction.",
     offer: { token: "next", group: 1, model: { providerID: "local", id: "b" }, name: "Second Model" },
   }
   macAdapter.communicate(abstention)
-  assert.deepEqual(macHost.calls.ghost.at(-1), [communicationText(abstention, true, "Option+Shift+P"), "status"])
+  assert.deepEqual(macHost.calls.ghost.at(-1), [communicationText(abstention, true, "Option+Shift+P"), "hint"])
   assert.deepEqual(macHost.calls.ghost.at(-1), [
     "[First Model] provided no prediction.\nOption+Shift+P: try [Second Model].",
-    "status",
+    "hint",
   ])
 
   const linuxHost = createFakeHost({ system: { platform: "linux" } })
   const linuxAdapter = createDesktopAdapter(linuxHost)
   linuxAdapter.communicate(abstention)
-  assert.deepEqual(linuxHost.calls.ghost.at(-1), [communicationText(abstention, true, "Alt+Shift+P"), "status"])
+  assert.deepEqual(linuxHost.calls.ghost.at(-1), [communicationText(abstention, true, "Alt+Shift+P"), "hint"])
   assert.deepEqual(linuxHost.calls.ghost.at(-1), [
     "[First Model] provided no prediction.\nAlt+Shift+P: try [Second Model].",
-    "status",
+    "hint",
   ])
 
   // communicate(undefined) must not withdraw an active suggestion.

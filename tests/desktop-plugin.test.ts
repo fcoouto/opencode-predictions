@@ -678,7 +678,7 @@ test("progress events update communication status for the active request", async
       serverId: "local",
       data: { requestID: req.requestID, sessionID: req.sessionID, message: "trying", modelName: "Fast Model" },
     })
-    assert.ok(h.host.calls.ghost.some(([text, kind]) => kind === "status" && typeof text === "string" && text.includes("Fast Model")))
+    assert.ok(h.host.calls.ghost.some(([text, kind]) => kind === "hint" && typeof text === "string" && text.includes("Fast Model")))
 
     pendingPredict.resolve(rpcOk({ text: "Final suggestion" }))
     await waitUntil(
