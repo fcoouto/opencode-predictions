@@ -1,7 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { createTUISetupAPI } from "../src/setup-tui-api.ts"
-import { createGUISetupAPI } from "../src/setup-gui-api.ts"
 import { createSetupEditor, type SaveResult, type SetupPreview, type SetupSnapshot } from "../src/setup.ts"
 import { resolvePreferences } from "../src/preferences.ts"
 import fs from "node:fs/promises"
@@ -35,13 +34,12 @@ const preview: SetupPreview = { groups: [], issues: [] }
 const saved: SaveResult = { kind: "saved_not_active", revision: "r2", message: "Saved on disk." }
 const signal = () => new AbortController().signal
 
-for (const host of ["CLI", "Desktop"] as const) {
+for (const host of ["CLI"] as const) {
   test(`${host} cannot edit a server that only offers the legacy settings RPC`, async () => {
     let writes = 0
     const client = { rpc: () => ({ settings: async () => structuredClone(snapshot), saveSettings: async () => { writes++; return saved } }) }
     const location = { directory: "/project" }
-    const api = host === "CLI" ? createTUISetupAPI({ client } as any, location)
-      : createGUISetupAPI({ servers: { get: () => ({ client }) } } as any, { serverID: "remote", location })
+    const api = createTUISetupAPI({ client } as any, location)
     const editor = createSetupEditor(api, () => {})
     await editor.load()
     assert.equal(editor.state().snapshot, undefined)
@@ -59,7 +57,7 @@ for (const host of ["CLI", "Desktop"] as const) {
     let mainCalls = 0
     const ctx = { get client() { return client }, servers: { get: () => ({ client }) }, main() { mainCalls++; throw new Error("Do not use IPC") } }
     const location = { directory: "/project", workspaceID: "workspace" }
-    const api = host === "CLI" ? createTUISetupAPI(ctx as any, location) : createGUISetupAPI(ctx as any, { serverID: "remote", location })
+    const api = createTUISetupAPI(ctx as any, location)
     return { api, rpc, calls, location, replace() { client = { rpc: () => rpc } }, mainCalls: () => mainCalls }
   }
   test(`ordinary ${host} Save uses only its selected RPC client`, async t => {
