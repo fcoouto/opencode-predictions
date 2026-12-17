@@ -11,8 +11,12 @@ const openFailedByEditor = new WeakMap<SetupEditor, boolean>()
 // Lowercases A-Z only. toLowerCase() also folds other letters: U+212A KELVIN SIGN becomes "k".
 const asciiLower = (text: string) => text.replace(/[A-Z]/g, letter => letter.toLowerCase())
 
-// Resolves "." and ".." and returns the root and the joined path. A POSIX path starts with "/". On Windows only a
-// drive root (C:/) or a UNC root (//server/share/) is accepted; a bare "/" or "\" root returns undefined.
+// True when a path has a ".." segment under either separator. Such a path is never treated as inside: a symlinked
+// directory before the ".." would make the OS resolve it somewhere else, and lexical resolution cannot see that.
+const hasParentSegment = (path: string) => path.split(/[\\/]/).includes("..")
+
+// Returns the root and the joined path, with "." dropped. A POSIX path starts with "/". On Windows only a drive root
+// (C:/) or a UNC root (//server/share/) is accepted; a bare "/" or "\" root returns undefined. A ".." returns undefined.
 function normalizePath(raw: string, windows: boolean): { root: string; path: string } | undefined {
   if (!raw) return undefined
   let root: string
@@ -39,10 +43,7 @@ function normalizePath(raw: string, windows: boolean): { root: string; path: str
   const stack: string[] = []
   for (const seg of rest.split("/")) {
     if (!seg || seg === ".") continue
-    if (seg === "..") {
-      stack.pop()
-      continue
-    }
+    if (seg === "..") return undefined
     stack.push(seg)
   }
 
@@ -52,7 +53,7 @@ function normalizePath(raw: string, windows: boolean): { root: string; path: str
 
 // True only when filePath is a file strictly inside directory. Both must be absolute on this platform.
 function isInsideWorkspace(filePath: string, directory: string | undefined, platform: string): boolean {
-  if (!directory || /[\\/]$/.test(filePath)) return false
+  if (!directory || /[\\/]$/.test(filePath) || hasParentSegment(filePath) || hasParentSegment(directory)) return false
   const windows = platform === "windows"
   const dir = normalizePath(directory, windows)
   const file = normalizePath(filePath, windows)

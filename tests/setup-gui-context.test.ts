@@ -504,7 +504,14 @@ test("workspace containment is not fooled by prefixes or dot segments", async ()
     { name: "sibling prefix /w vs /w2/x.md", directory: "/w", absolute: "/w2/x.md", expectedOpen: false },
     { name: "dot-dot escape /w/../x.md", directory: "/w", absolute: "/w/../x.md", expectedOpen: false },
     { name: "nested dot-dot escape /w/sub/../../x.md", directory: "/w", absolute: "/w/sub/../../x.md", expectedOpen: false },
-    { name: "dot-dot staying inside /w/sub/../x.md", directory: "/w", absolute: "/w/sub/../x.md", expectedOpen: true },
+    // Any ".." segment is refused before resolution: "sub" could be a symlink, and the OS would follow it.
+    { name: "dot-dot staying inside /w/sub/../x.md gets no Open", directory: "/w", absolute: "/w/sub/../x.md", expectedOpen: false },
+    { name: "symlinked directory then dot-dot /w/link/../x.md", directory: "/w", absolute: "/w/link/../x.md", expectedOpen: false },
+    { name: "a..b is a plain name, not a dot-dot segment", directory: "/w", absolute: "/w/a..b/x.md", expectedOpen: true },
+    { name: "POSIX backslash dot-dot /w/a\\..\\x.md", platform: "macos", directory: "/w", absolute: "/w/a\\..\\x.md", expectedOpen: false },
+    { name: "Windows dot-dot after a folder C:\\w\\a\\..\\x.md", platform: "windows", directory: "c:\\w", absolute: "C:\\w\\a\\..\\x.md", expectedOpen: false },
+    { name: "dot-dot in the directory /w/../w", directory: "/w/../w", absolute: "/w/x.md", expectedOpen: false },
+    { name: "Windows dot-dot in the directory c:\\w\\..\\w", platform: "windows", directory: "c:\\w\\..\\w", absolute: "C:\\w\\x.md", expectedOpen: false },
     { name: "trailing separator on directory /w/", directory: "/w/", absolute: "/w/x.md", expectedOpen: true },
     { name: "exact directory path itself is not a file inside", directory: "/w", absolute: "/w", expectedOpen: false },
     { name: "POSIX case difference /w vs /W/x.md", platform: "macos", directory: "/w", absolute: "/W/x.md", expectedOpen: false },
@@ -541,6 +548,21 @@ test("workspace containment is not fooled by prefixes or dot segments", async ()
     } finally {
       h.dispose()
     }
+  }
+})
+
+test("a .. segment removes Open but keeps Show", async () => {
+  const h = createContextHarness({
+    directory: "/w",
+    context: { set: true, path: "/w/link/../x.md", absolute: "/w/link/../x.md", managed: false, state: "ok", bytes: 10 },
+  })
+  try {
+    await h.openAdvanced()
+    const row = h.contextRow()
+    assert.equal(findButton(row, "Open file"), undefined)
+    assert.ok(findButton(row, "Show in Finder"))
+  } finally {
+    h.dispose()
   }
 })
 
