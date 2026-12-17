@@ -1,4 +1,4 @@
-import type { Reply, EscalationOffer } from "./service.ts"
+import type { Reply, EscalationOffer } from "./feedback.ts"
 export type Snapshot = { key?: string; eligible: boolean; draft: string }
 export type Activity = { kind: "initial" } | { kind: "alternative"; name: string }
 export type Communication = { message: string; offer?: EscalationOffer; pending?: boolean; activity?: Activity }

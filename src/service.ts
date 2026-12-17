@@ -1,13 +1,12 @@
 import { defaultTimeoutMs, parseOptions, type ModelRef } from "./options.ts"
 import { buildPrompt, collectTurns, parseSuggestion } from "./predict.ts"
 import { resolveModelGroups, type Candidate, type CatalogModel } from "./models.ts"
-import { statusNotice, reasonNotice, pluginVersion, feedbackRevision, type Notice } from "./feedback.ts"
+import { statusNotice, reasonNotice, pluginVersion, feedbackRevision, type Notice, type EscalationOffer, type Reply, type QueueEntry, type Status } from "./feedback.ts"
 import { appendGitHubContext, type LinkedPR } from "./github-prompt.ts"
 import { abortable } from "./abort.ts"
 export { abortable }
+export type { EscalationOffer, Reply, QueueEntry, Status }
 export type Request = { sessionID: string; completion: number; requestID?: string; manual?: boolean; escalation?: string }
-export type EscalationOffer = { token: string; group: number; model: ModelRef; name: string }
-export type Reply = { text?: string; reason?: string; notice?: Notice; escalation?: EscalationOffer; modelName?: string }
 export type Session = { id: string; parentID?: string; outcome?: string; time: { idle?: number; busy?: number; updated?: number }; location: { directory: string } }
 export type ServiceAPI = {
   session(id: string, signal: AbortSignal): Promise<Session>
@@ -19,8 +18,6 @@ export type ServiceAPI = {
   notice?(message: string, request: Request, notice?: Notice): void | Promise<void>
   progress?(modelName: string, request: Request): void | Promise<void>
 }
-export type QueueEntry = Candidate & { state: "ready" | "cooling" | "blocked"; reason?: string; retryAt?: number }
-export type Status = { enabled: boolean; models?: string; contextFile?: string; includeGithubPRContext?: boolean; candidates?: QueueEntry[]; groups?: { selectors: string; candidates: QueueEntry[] }[]; automatic: boolean; escalation?: "off" | "manual" | "automatic"; debug: boolean; timeoutMs: number; contextTurns: number; version: string; warnings: string[]; reason?: string; lastOutcome?: string; lastLatencyMs?: number; pluginVersion?: string; feedbackRevision?: number }
 
 function failurePolicy(error: unknown): { detail: string; delayMs: number; modelWide: boolean } {
   const value = error && typeof error === "object" ? error as { status?: unknown; reason?: unknown; message?: unknown; _tag?: unknown; retryAfterMs?: unknown } : {}

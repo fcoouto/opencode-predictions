@@ -1,5 +1,6 @@
 import plugin from "@opencode/plugin"
 import type { DesktopHost, Off } from "./adapters/desktop-host.ts"
+import { startDesktopPlugin } from "./desktop-plugin.ts"
 
 const off = (conn: Connection): Off => () => conn.Disconnect()
 
@@ -151,4 +152,17 @@ export function createHost(ctx: WindowContext): DesktopHost {
   }
 }
 
-export default plugin.defineWindow(() => {})
+export default plugin.defineWindow(ctx => {
+  const host = createHost(ctx)
+  const app = startDesktopPlugin(host, {
+    command: spec => ctx.AddCommand(spec),
+    dialog: spec =>
+      ctx.AddDialog({
+        id: spec.id,
+        title: spec.title,
+        size: "large",
+        render: (_view, props) => spec.render(props.data ?? {}) as UiNode,
+      }),
+  })
+  ctx.Disposing.Connect(() => app.dispose())
+})

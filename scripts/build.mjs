@@ -23,6 +23,17 @@ await build({
   mainFields: ["module", "main"],
   target: "es2022",
   external: ["@opencode/plugin", "@opencode/ui", "@rune/signal"],
+  plugins: [
+    {
+      name: "package-version",
+      setup(buildPlugin) {
+        buildPlugin.onLoad({ filter: /package\.json$/ }, () => ({
+          contents: JSON.stringify({ version: pkg.version }),
+          loader: "json",
+        }))
+      },
+    },
+  ],
   footer: { js: "module.exports = module.exports.default;" },
 })
 await writeFile("dist/gui/plugin.toml", [

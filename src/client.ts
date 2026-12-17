@@ -1,8 +1,7 @@
 import { abortable } from "./abort.ts"
-import type { Reply, Status } from "./service.ts"
 import { createController, type Activity, type Communication } from "./controller.ts"
 import { log } from "./log.ts"
-import { statusNotice, reasonNotice, formatStatus, feedbackRevision, type Notice, type StatusView } from "./feedback.ts"
+import { statusNotice, reasonNotice, formatStatus, feedbackRevision, type Notice, type Reply, type Status, type StatusView } from "./feedback.ts"
 import { defaultTimeoutMs } from "./options.ts"
 export type ClientState = { key: string; sessionID: string; completion: number; eligible: boolean; draft: string; automaticEligible?: boolean }
 export type ClientMemory = { mounted: boolean; suppressed: string[]; current?: string }
