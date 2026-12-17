@@ -114,12 +114,13 @@ function entryDetail(selector: string, catalog: readonly CatalogModel[]): string
  * Starts an action from a press. Psychoscript does not await press handlers, so the handler returns nothing
  * and a failed action is reported here instead of becoming an unhandled rejection.
  */
-function press(ctx: SetupPageContext, action: () => unknown): () => void {
+export function press(ctx: SetupPageContext, action: () => unknown): () => void {
   return () => {
     void (async () => {
       await action()
     })().catch(() => {
-      ctx.host.toast({ title: "Could not update models", variant: "error", persistent: false, duration: 8000 })
+      // duration is in seconds, as desktop-plugin.ts's toastDurationSeconds.
+      ctx.host.toast({ title: setupText.actionFailed, variant: "error", persistent: false, duration: 8 })
     })
   }
 }
@@ -438,8 +439,7 @@ export function modelSections(ctx: SetupPageContext): unknown[] {
             help: "Refresh matches",
             size: "small",
             variant: "ghost-muted",
-            busy: Boolean(currentState.previewing),
-            disabled: isLocked,
+            disabled: isLocked || Boolean(currentState.previewing),
             onPress: press(ctx, () => ctx.editor()?.preview()),
           }),
         ])

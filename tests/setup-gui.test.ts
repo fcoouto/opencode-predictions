@@ -21,6 +21,11 @@ async function waitUntil(predicate: () => boolean, label: string, timeoutMs = 25
   assert.fail(`Timed out waiting for: ${label}`)
 }
 
+// Save runs in the background now that its press handler returns nothing: wait until it leaves the saving state.
+async function saveSettled(h: { render(): unknown }) {
+  await waitUntil(() => !!findButton(h.render(), "Save changes"), "save settled")
+}
+
 function okJson(json: unknown): HostResponse {
   return { ok: true, status: 200, json, text: JSON.stringify(json) }
 }
@@ -540,7 +545,8 @@ test("Save sends only edited fields and reads back an active result", async () =
 
     const saveBtn = findButton(tree, "Save changes")!
     assert.equal(saveBtn.props.disabled, false)
-    await saveBtn.props.onPress()
+    saveBtn.props.onPress()
+    await saveSettled(h)
 
     await waitUntil(() => h.saves.length === 1, "save completed")
     assert.deepEqual(h.saves[0].input.fields, { automatic: true, includeGithubPRContext: true })
@@ -565,7 +571,8 @@ test("GitHub PR context round-trips on and off", async () => {
     assert.equal(findSwitch(tree, "Include GitHub PR context")!.props.checked, true)
 
     findSwitch(tree, "Include GitHub PR context")!.props.onChange({ kind: "change", checked: false })
-    await findButton(h.render(), "Save changes")!.props.onPress()
+    findButton(h.render(), "Save changes")!.props.onPress()
+    await saveSettled(h)
     await waitUntil(() => h.saves.length === 1, "save off")
     assert.deepEqual(h.saves[0].input.fields, { includeGithubPRContext: false })
     assert.equal(h.snapshot().fields.includeGithubPRContext, false)
@@ -573,7 +580,8 @@ test("GitHub PR context round-trips on and off", async () => {
     tree = h.render()
     assert.equal(findSwitch(tree, "Include GitHub PR context")!.props.checked, false)
     findSwitch(tree, "Include GitHub PR context")!.props.onChange({ kind: "change", checked: true })
-    await findButton(h.render(), "Save changes")!.props.onPress()
+    findButton(h.render(), "Save changes")!.props.onPress()
+    await saveSettled(h)
     await waitUntil(() => h.saves.length === 2, "save on")
     assert.deepEqual(h.saves[1].input.fields, { includeGithubPRContext: true })
     assert.equal(h.snapshot().fields.includeGithubPRContext, true)
@@ -667,7 +675,8 @@ test("conflict and failure keep the draft, and saved-not-active is explained", a
     try {
       await h.idle()
       findSwitch(h.render(), "Enable Predictions")!.props.onChange({ kind: "change", checked: false })
-      await findButton(h.render(), "Save changes")!.props.onPress()
+      findButton(h.render(), "Save changes")!.props.onPress()
+      await saveSettled(h)
       await waitUntil(() => h.saves.length === 1, `${saveKind} save finished`)
       const tree = h.render()
       const statusText = findNode(tree, n => n.kind === "text" && (n.children[0] as any)?.role === "status")
@@ -1031,17 +1040,53 @@ test("switching server aborts if target changes while confirmation is open", asy
     h.switchTarget("remote-host", "/remote-dir")
 
     const switchBtn = findButton(findRow(h.render(), "predictions-switch")!, "Switch server")!
-    const pendingPress = switchBtn.props.onPress()
+    switchBtn.props.onPress()
     assert.equal(h.confirms.length, 1)
 
     // Routed session switches back to local before the user answers the dialog.
     h.switchTarget("local", "/project")
     resolveConfirm(true)
-    await pendingPress
+    await flushMicrotasks(64)
 
     assert.equal(h.reads, 1, "must not dispose and re-open after target changed back")
     assert.equal(findSwitch(h.render(), "Enable Predictions")!.props.checked, false)
   } finally {
+    h.dispose()
+  }
+})
+
+test("a rejected confirmation shows a safe toast and no unhandled rejection", async () => {
+  const unhandled: unknown[] = []
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason)
+  }
+  process.on("unhandledRejection", onUnhandled)
+  const h = createSetupHarness({
+    overrides: {
+      dialogs: {
+        confirm: async () => {
+          throw new Error("provider secret detail")
+        },
+      },
+    },
+  })
+  try {
+    await h.idle()
+    findSwitch(h.render(), "Predict After Replies")!.props.onChange({ kind: "change", checked: true })
+
+    findButton(h.render(), "Reset to defaults")!.props.onPress()
+    await waitUntil(() => h.host.calls.toasts.length === 1, "failure toast")
+    await waitMs(10)
+
+    const [toast] = h.host.calls.toasts
+    assert.equal(toast.title, "Could not complete that action. Try again.")
+    assert.equal(toast.variant, "error")
+    assert.equal(toast.duration, 8)
+    assert.equal(toast.persistent, false)
+    assert.doesNotMatch(JSON.stringify(toast), /provider secret/)
+    assert.deepEqual(unhandled, [])
+  } finally {
+    process.off("unhandledRejection", onUnhandled)
     h.dispose()
   }
 })

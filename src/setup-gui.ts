@@ -11,7 +11,7 @@ import {
 import { setupText } from "./setup-copy.ts"
 import { contextFileRow } from "./setup-gui-context.ts"
 import { createGUISetupAPI } from "./setup-gui-api.ts"
-import { cancelModelPreview, modelSections, patternDialog, syncModelPreview } from "./setup-gui-models.ts"
+import { cancelModelPreview, modelSections, patternDialog, press, syncModelPreview } from "./setup-gui-models.ts"
 
 export { setupText }
 
@@ -369,7 +369,7 @@ export function registerSetupGUI(
                   size: "small",
                   variant: "neutral",
                   disabled: !!currentState?.saving,
-                  onPress: async () => {
+                  onPress: press(pageCtx, async () => {
                     const next = switching()
                     if (!next || !pinned) return
                     const pinnedKey = pinned.key
@@ -387,7 +387,7 @@ export function registerSetupGUI(
                     if (disposed) return
                     pinned?.editor.dispose()
                     open(next)
-                  },
+                  }),
                 }),
               ),
             ]),
@@ -624,7 +624,7 @@ export function registerSetupGUI(
                   size: "small",
                   variant: "neutral",
                   disabled: isLocked || !hasSavedOverrides,
-                  onPress: async () => {
+                  onPress: press(pageCtx, async () => {
                     if (
                       state()?.dirty &&
                       !(await host.dialogs.confirm({
@@ -639,7 +639,7 @@ export function registerSetupGUI(
                     if (!ed) return
                     ed.resetPreferences()
                     syncTimeoutFromState()
-                  },
+                  }),
                 }),
               ),
             ]),
@@ -661,7 +661,7 @@ export function registerSetupGUI(
                         size: "small",
                         variant: "neutral",
                         disabled: !!currentState.saving,
-                        onPress: async () => {
+                        onPress: press(pageCtx, async () => {
                           if (
                             state()?.dirty &&
                             !(await host.dialogs.confirm({
@@ -674,7 +674,7 @@ export function registerSetupGUI(
                             return
                           }
                           if (pinned) loadEditor(pinned.editor)
-                        },
+                        }),
                       })
                     : undefined,
                   ui.button({
@@ -692,7 +692,7 @@ export function registerSetupGUI(
                     size: "small",
                     variant: "contrast",
                     disabled: isReadOnly || !currentState.dirty || !!currentState.saving || blocksSave(currentState.issues),
-                    onPress: async () => {
+                    onPress: press(pageCtx, async () => {
                       const ed = current()
                       if (!ed) return
                       const result = await ed.save()
@@ -700,7 +700,7 @@ export function registerSetupGUI(
                         lastSaveAt = Date.now()
                       }
                       if (!disposed && !state()?.dirty) syncTimeoutFromState()
-                    },
+                    }),
                   }),
                 ]),
               ),

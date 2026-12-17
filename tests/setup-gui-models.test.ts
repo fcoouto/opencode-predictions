@@ -1144,7 +1144,10 @@ test("a failed action reports a safe toast instead of an unhandled rejection", a
     await waitUntil(() => h.host.calls.toasts.length === 1, "failure toast")
 
     const [toast] = h.host.calls.toasts
+    assert.equal(toast.title, "Could not complete that action. Try again.")
     assert.equal(toast.variant, "error")
+    assert.equal(toast.duration, 8)
+    assert.equal(toast.persistent, false)
     assert.equal(toast.description, undefined)
     assert.doesNotMatch(JSON.stringify(toast), /provider secret/)
     assert.deepEqual(h.entryTitles(), [])
@@ -1153,18 +1156,19 @@ test("a failed action reports a safe toast instead of an unhandled rejection", a
   }
 })
 
-test("Refresh matches shows busy while the counts are recomputed", async () => {
+test("Refresh matches is disabled while the counts are recomputed", async () => {
   const h = createModelsHarness()
   try {
     await h.idle()
     const refresh = () => findTrigger(h.render(), "Refresh matches")!
-    assert.equal(refresh().props.busy, false)
+    assert.equal(refresh().props.disabled, false)
+    assert.equal("busy" in refresh().props, false)
 
     refresh().props.onPress()
-    assert.equal(refresh().props.busy, true)
+    assert.equal(refresh().props.disabled, true)
 
     await flushMicrotasks(64)
-    assert.equal(refresh().props.busy, false)
+    assert.equal(refresh().props.disabled, false)
   } finally {
     h.dispose()
   }

@@ -12,6 +12,8 @@ export const setupText = {
   cost: "Match counts check model names only and send no conversation. Predictions use provider quota and may incur charges; a model's name does not mean it is free.",
   escalation: "Errors always fall back to the next model automatically. Escalation only controls what happens when a model gives no suggestion.",
   disabled: "Controls stay editable while predictions are off; changes apply when you turn them on.",
+  // Toast title for a settings action that failed. No 0.5.0 string fits a generic failure.
+  actionFailed: "Could not complete that action. Try again.",
 }
 export const setupTUIText = {
   scope: setupText.scope,
