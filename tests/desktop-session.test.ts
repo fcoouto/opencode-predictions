@@ -496,3 +496,28 @@ test("the local default location arriving later fires onInvalidate", async () =>
 
   sessionState.dispose()
 })
+
+test("onInvalidate passes the reason for events, route changes, server changes, and default location", async () => {
+  const host = createFakeHost()
+  const pendingLocation = deferred<HostResponse>()
+  host.respond.request(/^\/api\/location$/, pendingLocation.promise)
+
+  const sessionState = createSessionState(host)
+  const reasons: Array<string | undefined> = []
+  sessionState.onInvalidate(reason => {
+    reasons.push(reason)
+  })
+
+  pendingLocation.resolve(okJson({ directory: "/default" }))
+  await flush()
+
+  host.emit.routed(setupHealthySession(host))
+  await flush()
+  host.emit.servers([{ key: "local", isLocal: true, current: true }])
+  host.emit.event({ type: "config.updated", serverId: "local" })
+  host.emit.event({ type: "plugin.updated", serverId: "local" })
+
+  assert.deepEqual(reasons, ["location", "routed", "servers", "config.updated", "plugin.updated"])
+
+  sessionState.dispose()
+})

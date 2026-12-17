@@ -117,12 +117,19 @@ function eventSessionId(data: unknown): string | undefined {
   return undefined
 }
 
+export type SessionInvalidateReason =
+  | typeof configUpdatedEvent
+  | typeof pluginUpdatedEvent
+  | "routed"
+  | "servers"
+  | "location"
+
 export function createSessionState(host: DesktopHost): {
   state(draft: string, eligible: boolean): ClientState | undefined
   scope(): string | undefined
   target(): { server: string; directory: string; local: boolean } | undefined
   replyCompleted(): boolean
-  onInvalidate(fn: () => void): Off
+  onInvalidate(fn: (reason?: SessionInvalidateReason) => void): Off
   dispose(): void
 } {
   let disposed = false
@@ -138,15 +145,15 @@ export function createSessionState(host: DesktopHost): {
 
   const sessionCache = new Map<string, SessionCacheEntry>()
   const messageCache = new Map<string, MessageCacheEntry>()
-  const invalidateListeners = new Set<() => void>()
+  const invalidateListeners = new Set<(reason?: SessionInvalidateReason) => void>()
 
   const localServer = () => host.servers.list().find(server => server.isLocal)
   const isLocalServer = (serverId: string) => host.servers.list().some(server => server.key === serverId && server.isLocal)
   const targetServerKey = () => host.sessions.routed()?.serverId ?? localServer()?.key
 
-  const fireInvalidate = () => {
+  const fireInvalidate = (reason: SessionInvalidateReason) => {
     if (disposed) return
-    for (const fn of [...invalidateListeners]) fn()
+    for (const fn of [...invalidateListeners]) fn(reason)
   }
 
   const clearEventSubscriptions = () => {
@@ -192,7 +199,7 @@ export function createSessionState(host: DesktopHost): {
       defaultLocationLoading = false
       if (!directory || directory === defaultLocation) return
       defaultLocation = directory
-      if (!host.sessions.routed()) fireInvalidate()
+      if (!host.sessions.routed()) fireInvalidate("location")
     })()
   }
 
@@ -293,9 +300,9 @@ export function createSessionState(host: DesktopHost): {
     subscribedServer = server
     if (!server) return
 
-    const onInvalidateEvent = (expectedType: string) => (event: { type: string; serverId: string }) => {
+    const onInvalidateEvent = (expectedType: typeof configUpdatedEvent | typeof pluginUpdatedEvent) => (event: { type: string; serverId: string }) => {
       if (disposed || event.type !== expectedType || event.serverId !== targetServerKey()) return
-      fireInvalidate()
+      fireInvalidate(expectedType)
     }
 
     eventOffs = [
@@ -337,13 +344,13 @@ export function createSessionState(host: DesktopHost): {
       const routed = host.sessions.routed()
       if (routed) ensureSessionState(routed)
       else syncDefaultLocation()
-      fireInvalidate()
+      fireInvalidate("routed")
     }),
     host.servers.onChanged(() => {
       if (disposed) return
       syncEventSubscriptions()
       syncDefaultLocation()
-      fireInvalidate()
+      fireInvalidate("servers")
     }),
   ]
 
@@ -409,7 +416,7 @@ export function createSessionState(host: DesktopHost): {
 
       return false
     },
-    onInvalidate(fn: () => void): Off {
+    onInvalidate(fn: (reason?: SessionInvalidateReason) => void): Off {
       if (disposed) return () => {}
       invalidateListeners.add(fn)
       return () => {

@@ -1316,6 +1316,97 @@ test("a dirty or saving draft is never reloaded by an event or a visit", async t
   }
 })
 
+test("unlisted server with a loaded snapshot and error shows the unavailable row", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+  const h = createPluginSetupHarness()
+  try {
+    await flushMicrotasks()
+    assert.equal(h.reads, 1)
+
+    h.host.emit.servers([])
+    h.commands.get("setup")!.run()
+    await flushMicrotasks()
+    assert.equal(h.reads, 1, "unlisted server fails before calling settingsV2")
+
+    const tree = h.render()
+    assert.ok(findRow(tree, "predictions-unavailable"))
+    assert.equal(findRow(tree, "predictions-error"), undefined)
+    assert.equal(findSwitch(tree, "Predict After Replies")?.props.disabled, false)
+  } finally {
+    h.dispose()
+  }
+})
+
+test("a dirty draft survives a server-list change after a failed load", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+  const h = createPluginSetupHarness()
+  try {
+    await flushMicrotasks()
+    assert.equal(h.reads, 1)
+    assert.equal(findSwitch(h.render(), "Predict After Replies")!.props.checked, false)
+
+    // A refresh while the pinned server is unlisted fails, keeping the snapshot and editable controls.
+    h.host.emit.servers([])
+    h.commands.get("setup")!.run()
+    await flushMicrotasks()
+    assert.equal(h.reads, 1)
+    assert.ok(findRow(h.render(), "predictions-unavailable"))
+
+    // Editing makes the draft dirty; the server reappearing must not discard the draft.
+    findSwitch(h.render(), "Predict After Replies")!.props.onChange({ kind: "change", checked: true })
+    assert.equal(findSwitch(h.render(), "Predict After Replies")!.props.checked, true)
+
+    h.snapshot.fields.automatic = false
+    h.host.emit.servers([{ key: "local", isLocal: true, current: true }])
+    await flushMicrotasks()
+
+    const tree = h.render()
+    assert.equal(h.reads, 1)
+    assert.equal(findSwitch(tree, "Predict After Replies")!.props.checked, true)
+    assert.equal(findButton(tree, "Save changes")!.props.disabled, false)
+    assert.equal(findRow(tree, "predictions-unavailable"), undefined)
+  } finally {
+    h.dispose()
+  }
+})
+
+test("a route change on the same pin does not reload a clean draft", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+  const h = createPluginSetupHarness()
+  try {
+    await flushMicrotasks()
+    assert.equal(h.reads, 1)
+    assert.equal(findSwitch(h.render(), "Predict After Replies")!.props.checked, false)
+
+    h.snapshot.fields.automatic = true
+    h.snapshot.revision = "r2"
+
+    // Route changes within the same (server, directory) pin and server-list updates do not reload.
+    h.host.emit.routed({
+      id: "ses_2",
+      serverId: "local",
+      directory: "/default-dir",
+      status: "idle",
+      version: 1,
+      messagesVersion: 1,
+    })
+    h.host.emit.routed(undefined)
+    h.host.emit.servers([{ key: "local", isLocal: true, current: true }])
+    await flushMicrotasks()
+
+    assert.equal(h.reads, 1)
+    assert.equal(findSwitch(h.render(), "Predict After Replies")!.props.checked, false)
+
+    // A config.updated event on the same pin still reloads the clean draft.
+    h.host.emit.event({ type: "config.updated", serverId: "local" })
+    await flushMicrotasks()
+    assert.equal(h.reads, 2)
+    assert.equal(findSwitch(h.render(), "Predict After Replies")!.props.checked, true)
+  } finally {
+    h.dispose()
+  }
+})
+
 test("rendering every frame never reloads", async t => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
   const h = createPluginSetupHarness()

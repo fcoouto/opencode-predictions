@@ -1,4 +1,5 @@
 import type { DesktopHost, Off } from "./adapters/desktop-host.ts"
+import type { SessionInvalidateReason } from "./adapters/desktop-session.ts"
 import { defaultTimeoutMs } from "./options.ts"
 import {
   blocksSave,
@@ -86,7 +87,7 @@ export function registerSetupGUI(
   register: SetupRegister,
   target: () => SetupTarget | undefined,
   openStatus: () => void,
-  onInvalidate?: (fn: () => void) => Off,
+  onInvalidate?: (fn: (reason?: SessionInvalidateReason) => void) => Off,
   onVisit?: (fn: () => void) => Off,
 ): () => void {
   let disposed = false
@@ -211,15 +212,18 @@ export function registerSetupGUI(
         pinned.target = next
         changed = true
       }
+      const pinnedState = pinned.editor.state()
       if (
         fromServers &&
         pinned.failedWithoutServer &&
-        !pinned.editor.state().loading &&
+        !pinnedState.loading &&
         serverListed(pinned.target.server)
       ) {
         pinned.failedWithoutServer = false
-        loadEditor(pinned.editor)
-        return
+        if (!pinnedState.snapshot && !pinnedState.dirty && !pinnedState.saving) {
+          loadEditor(pinned.editor)
+          return
+        }
       }
       if (fromServers) changed = true
     }
@@ -271,10 +275,12 @@ export function registerSetupGUI(
     host.servers.onChanged(() => syncTarget(true)),
     ...(onInvalidate
       ? [
-          onInvalidate(() => {
+          onInvalidate(reason => {
             const prevPinned = pinned
             syncTarget(false)
-            if (pinned === prevPinned) refreshCleanDraft()
+            if (pinned === prevPinned && (reason === "config.updated" || reason === "plugin.updated")) {
+              refreshCleanDraft()
+            }
           }),
         ]
       : []),
@@ -392,7 +398,7 @@ export function registerSetupGUI(
           !!currentState?.error &&
           (pinned.failedWithoutServer || !serverListed(pinned.target.server))
 
-        if (!pinned || (!currentState?.snapshot && !currentState?.loading && (!currentState?.error || missingServerError))) {
+        if (!pinned || (!currentState?.loading && (missingServerError || (!currentState?.snapshot && !currentState?.error)))) {
           children.push(
             ui.settingsList({}, [
               ui.settingsRow({
