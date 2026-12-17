@@ -428,6 +428,7 @@ test("page orders Behavior, Models, Advanced with exact labels and Advanced coll
         ["predictions-advanced", "Advanced settings"],
         ["predictions-advanced-timeout", "Timeout per model"],
         ["predictions-advanced-context", "Recent interactions"],
+        ["predictions-advanced-context-file", "Context file"],
         ["predictions-advanced-github", "Include GitHub PR context"],
         ["predictions-advanced-debug", "Debug notices"],
       ],
