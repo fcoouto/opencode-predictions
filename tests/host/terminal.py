@@ -70,6 +70,14 @@ import re
 def screen_text():
     return re.sub(r"\x1b\[[0-9;?<>=]*[ -/]*[@-~]|\x1b[()][A-Z0-9]|\x1b[=>]", "", output.decode(errors="replace"))
 
+def painted(expected, text=None):
+    """True when the screen paints expected text; the CLI may omit blank cells between words."""
+    squash = lambda value: re.sub(r"\s+", "", value)
+    return squash(expected) in squash(screen_text() if text is None else text)
+
+def palette_open():
+    return "commands" in screen_text().lower()
+
 def capture(name):
     directory_ = os.environ.get("PREDICTIONS_CAPTURE_DIR")
     if directory_:
@@ -80,7 +88,7 @@ def send_and_wait(keys, expected, seconds=15):
     """Send keys, then wait until the real dialog paints the expected text."""
     output.clear()
     os.write(master, keys)
-    pump_until(lambda: expected in screen_text(), seconds)
+    pump_until(lambda: painted(expected), seconds)
 
 def settle(seconds):
     end = time.monotonic() + seconds
@@ -90,7 +98,7 @@ def choose(label, wait=0.8):
     """Type to filter the real select dialog, then press Enter on the match."""
     output.clear()
     os.write(master, label.encode())
-    pump_until(lambda: label in screen_text(), 10)
+    pump_until(lambda: painted(label), 10)
     settle(0.4)
     os.write(master, b"\r")
     settle(wait)
@@ -99,14 +107,14 @@ try:
     if os.environ.get("PREDICTIONS_SETUP_FULL") == "1":
         pump_until(lambda: pathlib.Path(observation + ".ready").exists())
         send_and_wait(b"\x1b[17~", "Predictions Setup")
-        pump_until(lambda: "Behavior" in screen_text())
+        pump_until(lambda: painted("Behavior"))
         capture("full-root")
         choose("Behavior")
         choose("Enable Predictions")
         choose("Predict After Replies")
         choose("Escalation Mode")
         choose("Automatically")
-        pump_until(lambda: "Auto once" in screen_text())
+        pump_until(lambda: painted("Auto once"))
         os.write(master, b"\x1b"); settle(0.8)
         choose("Advanced")
         choose("Timeout per model")
@@ -124,46 +132,48 @@ try:
         capture("full-models")
         os.write(master, b"\x1b"); settle(0.6)
         os.write(master, b"\x1b"); settle(0.8)
-        pump_until(lambda: "unsaved changes" in screen_text())
+        pump_until(lambda: painted("unsaved changes"))
         choose("Save changes", 2.0)
-        pump_until(lambda: "Saved" in screen_text(), 20)
+        pump_until(lambda: painted("Saved"), 20)
         capture("full-saved")
         os.write(master, b"\r"); settle(1.0)
         # Leaving a saved (clean) menu needs no confirmation; reopening shows the saved values.
         os.write(master, b"\x1b"); settle(1.0)
         output.clear()
         os.write(master, b"\x1b[17~")
-        pump_until(lambda: "Predictions Setup" in screen_text() and "PR on" in screen_text(), 20)
+        pump_until(lambda: painted("Predictions Setup") and painted("PR on"), 20)
         capture("full-reopened")
         text = screen_text()
-        assert "Off · After replies on · auto" in text and "9000 ms · 5 recent · PR on" in text, text[-1500:]
+        assert painted("Off · After replies on · auto", text) and painted("9000 ms · 5 recent · PR on", text), text[-1500:]
         print(json.dumps({"fullSetup": True, "host": json.loads(pathlib.Path(observation + ".host").read_text())}))
     elif os.environ.get("PREDICTIONS_SETUP_TEST") == "1":
         pump_until(lambda: pathlib.Path(observation + ".ready").exists())
-        send_and_wait(b"\x10", "Commands")  # Ctrl+P opens OpenCode's command palette.
+        output.clear()
+        os.write(master, b"\x10")  # Ctrl+P opens OpenCode's command palette.
+        pump_until(palette_open, 15)
         output.clear()
         os.write(master, b"Predic")
         commands = ("Predictions Setup", "Predict next prompt", "Prediction status and preview")
-        pump_until(lambda: all(command in screen_text() for command in commands))
+        pump_until(lambda: all(painted(command) for command in commands))
         send_and_wait(b"tions Set", "tions Set")
         output.clear()
         os.write(master, b"\r")
-        pump_until(lambda: "Behavior" in screen_text() and "Advanced" in screen_text())
+        pump_until(lambda: painted("Behavior") and painted("Advanced"))
         capture("root")
-        assert "unsaved" not in screen_text()
+        assert not painted("unsaved")
         # Behavior is the first selectable row: open it and toggle Enable Predictions.
         send_and_wait(b"\r", "Enable Predictions")
         capture("behavior")
         os.write(master, b"\r")
-        pump_until(lambda: "Off" in screen_text())
+        pump_until(lambda: painted("Off"))
         output.clear()
         os.write(master, b"\x1b")
-        pump_until(lambda: "unsaved changes" in screen_text())
+        pump_until(lambda: painted("unsaved changes"))
         capture("root-dirty")
         # Type to filter, then choose Save changes.
         send_and_wait(b"Save", "Save changes")
         os.write(master, b"\r")
-        pump_until(lambda: "Saved" in screen_text(), 20)
+        pump_until(lambda: painted("Saved"), 20)
         capture("saved")
         os.write(master, b"\r")
         print(json.dumps({"setupSaved": True}))
