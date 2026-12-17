@@ -23,6 +23,7 @@ export default Plugin.define({
     const client = startClient({
       memory: ctx.storage?.memory("prediction-lifecycle", { initial: { mounted: false, suppressed: [] as string[] } }),
       scope: () => { const value = connection(); return value ? JSON.stringify([value.server.id, value.location]) : undefined },
+      randomID: () => crypto.randomUUID(),
       state: () => {
         const value = session()
         if (!value || !value.server.connected || !value.location || value.pending) return

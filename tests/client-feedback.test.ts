@@ -15,7 +15,7 @@ function fixture(overrides: Partial<ClientHost> = {}) {
   const views: StatusView[] = []
   let calls = 0
   let clears = 0
-  const client = startClient({ scope: () => scope, state: () => state, status: async () => status, predict: async () => { calls++; return { reason: "no_suggestion" } }, paint: () => false, insert: () => false, focus() {}, show: notice => notices.push(notice), clearNotice: () => { clears++ }, openStatus: view => { views.push(view) }, ...overrides })
+  const client = startClient({ scope: () => scope, randomID: () => crypto.randomUUID(), state: () => state, status: async () => status, predict: async () => { calls++; return { reason: "no_suggestion" } }, paint: () => false, insert: () => false, focus() {}, show: notice => notices.push(notice), clearNotice: () => { clears++ }, openStatus: view => { views.push(view) }, ...overrides })
   return { client, notices, views, get calls() { return calls }, get clears() { return clears }, get state() { return state }, set state(value) { state = value }, get status() { return status }, set status(value) { status = value }, set scope(value: string | undefined) { scope = value } }
 }
 

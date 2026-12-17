@@ -3,6 +3,8 @@ import { buildPrompt, collectTurns, parseSuggestion } from "./predict.ts"
 import { resolveModelGroups, type Candidate, type CatalogModel } from "./models.ts"
 import { statusNotice, reasonNotice, pluginVersion, feedbackRevision, type Notice } from "./feedback.ts"
 import { appendGitHubContext, type LinkedPR } from "./github-prompt.ts"
+import { abortable } from "./abort.ts"
+export { abortable }
 export type Request = { sessionID: string; completion: number; requestID?: string; manual?: boolean; escalation?: string }
 export type EscalationOffer = { token: string; group: number; model: ModelRef; name: string }
 export type Reply = { text?: string; reason?: string; notice?: Notice; escalation?: EscalationOffer; modelName?: string }
@@ -19,15 +21,6 @@ export type ServiceAPI = {
 }
 export type QueueEntry = Candidate & { state: "ready" | "cooling" | "blocked"; reason?: string; retryAt?: number }
 export type Status = { enabled: boolean; models?: string; contextFile?: string; includeGithubPRContext?: boolean; candidates?: QueueEntry[]; groups?: { selectors: string; candidates: QueueEntry[] }[]; automatic: boolean; escalation?: "off" | "manual" | "automatic"; debug: boolean; timeoutMs: number; contextTurns: number; version: string; warnings: string[]; reason?: string; lastOutcome?: string; lastLatencyMs?: number; pluginVersion?: string; feedbackRevision?: number }
-
-export async function abortable<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
-  signal.throwIfAborted()
-  let onAbort: () => void = () => {}
-  try {
-    const aborted = new Promise<never>((_, reject) => { onAbort = () => reject(signal.reason); signal.addEventListener("abort", onAbort, { once: true }) })
-    return await Promise.race([work(), aborted])
-  } finally { signal.removeEventListener("abort", onAbort) }
-}
 
 function failurePolicy(error: unknown): { detail: string; delayMs: number; modelWide: boolean } {
   const value = error && typeof error === "object" ? error as { status?: unknown; reason?: unknown; message?: unknown; _tag?: unknown; retryAfterMs?: unknown } : {}

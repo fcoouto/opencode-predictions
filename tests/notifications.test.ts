@@ -8,6 +8,7 @@ test("all client notifications get exactly one prefix and background status stay
   let fail = false
   const client = startClient({
     scope: () => "server/project",
+    randomID: () => crypto.randomUUID(),
     state: () => ({ key: "session/2", sessionID: "session", completion: 2, eligible: true, draft: "" }),
     status: async () => ({ enabled: true, automatic: false, debug: false, timeoutMs: 8000, contextTurns: 3, version: "one", warnings: [], feedbackRevision: 1 }),
     predict: async (_state, _id, _signal, notice) => {
@@ -44,6 +45,7 @@ test("unmatched configurations notify from health inspection without generation"
     }, { models, automatic }, "/project")
     const client = startClient({
       scope: () => "server/project",
+      randomID: () => crypto.randomUUID(),
       state: () => ({ key: "session/2", sessionID: "session", completion: 2, eligible: true, draft: "" }),
       status: signal => service.inspect(signal),
       predict: (state, _id, signal) => service.predict(state, signal),

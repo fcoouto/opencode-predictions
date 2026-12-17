@@ -1,4 +1,5 @@
-import { abortable, type Reply, type Status } from "./service.ts"
+import { abortable } from "./abort.ts"
+import type { Reply, Status } from "./service.ts"
 import { createController, type Activity, type Communication } from "./controller.ts"
 import { log } from "./log.ts"
 import { statusNotice, reasonNotice, formatStatus, feedbackRevision, type Notice, type StatusView } from "./feedback.ts"
@@ -8,6 +9,7 @@ export type ClientMemory = { mounted: boolean; suppressed: string[]; current?: s
 export type ClientHost = {
   memory?: readonly [ClientMemory, (mutation: (draft: ClientMemory) => void) => void]
   scope(): string | undefined
+  randomID(): string
   state(): ClientState | undefined
   status(signal: AbortSignal): Promise<Status>
   predict(state: ClientState, requestID: string, signal: AbortSignal, notice: (message: string, final?: Notice, modelName?: string) => void, manual?: boolean, escalation?: string): Promise<Reply>
@@ -137,7 +139,7 @@ export function startClient(host: ClientHost) {
       try {
         let reply: Reply
         try {
-          reply = await abortable(() => host.predict(state, crypto.randomUUID(), requestSignal, (message, notice, modelName) => {
+          reply = await abortable(() => host.predict(state, host.randomID(), requestSignal, (message, notice, modelName) => {
             if (predicting !== flight || !live() || requestSignal.aborted) return
             if (modelName) { renew(); controller.progress(modelName); return }
             if (notice) { final = notice; return }
