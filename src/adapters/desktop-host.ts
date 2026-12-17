@@ -74,6 +74,7 @@ export type DesktopHost = {
     randomID(): string
     reveal(path: string): boolean
     openPath(path: string): boolean
+    reducedMotion(): boolean
     platform: "macos" | "windows" | "linux" | string
   }
   app: { version: string; announce(message: string): void }

@@ -1,4 +1,4 @@
-import { communicationText, type Communication } from "../controller.ts"
+import { communicationText, desktopMeter, type Communication } from "../controller.ts"
 import type { DesktopHost, GhostKind, Off } from "./desktop-host.ts"
 
 type Shown =
@@ -121,7 +121,7 @@ export function createDesktopAdapter(host: DesktopHost): {
     },
     communicate(value: Communication | undefined): void {
       if (disposed) return
-      const text = value && communicationText(value, true, shortcut)
+      const text = value && communicationText(value, host.system.reducedMotion(), shortcut, desktopMeter)
       if (!text) {
         if (shown?.kind === "status") {
           clear()

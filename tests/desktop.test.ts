@@ -263,19 +263,31 @@ test("hint shows the effective shortcut as Option + Shift + P for a Prediction. 
   adapter.dispose()
 })
 
+test("activity shows the dot meter without the U+FFFB prefix and animates", () => {
+  const host = createFakeHost({ system: { platform: "macos", reducedMotion: () => false } })
+  const adapter = createDesktopAdapter(host)
+  const frame = /^(\u26AB\uFE0E\u26AA\uFE0E\u26AA\uFE0E|\u26AA\uFE0E\u26AB\uFE0E\u26AA\uFE0E|\u26AA\uFE0E\u26AA\uFE0E\u26AB\uFE0E)/
+  adapter.communicate({ message: "", activity: { kind: "initial" } })
+  const [initial, kind] = host.calls.ghost.at(-1)!
+  assert.equal(kind, "status")
+  assert.match(initial!, new RegExp(frame.source + "$"))
+  assert.equal(initial!.includes("\uFFFB"), false)
+  adapter.communicate({ message: "", activity: { kind: "alternative", name: "Next model" } })
+  assert.match(host.calls.ghost.at(-1)![0]!, new RegExp(frame.source + " Next model$"))
+  adapter.dispose()
+})
+
 test("status communication uses the status kind and reduced-motion text", () => {
-  const macHost = createFakeHost({ system: { platform: "macos" } })
+  const macHost = createFakeHost({ system: { platform: "macos", reducedMotion: () => true } })
   const macAdapter = createDesktopAdapter(macHost)
 
   const initial: Communication = { message: "", activity: { kind: "initial" } }
   macAdapter.communicate(initial)
-  assert.deepEqual(macHost.calls.ghost.at(-1), [communicationText(initial, true, "Option+Shift+P"), "status"])
-  assert.deepEqual(macHost.calls.ghost.at(-1), ["\uFFFB…", "status"])
+  assert.deepEqual(macHost.calls.ghost.at(-1), ["…", "status"])
 
   const alternative: Communication = { message: "", activity: { kind: "alternative", name: "Next model" } }
   macAdapter.communicate(alternative)
-  assert.deepEqual(macHost.calls.ghost.at(-1), [communicationText(alternative, true, "Option+Shift+P"), "status"])
-  assert.deepEqual(macHost.calls.ghost.at(-1), ["\uFFFB… Next model", "status"])
+  assert.deepEqual(macHost.calls.ghost.at(-1), ["… Next model", "status"])
 
   const abstention: Communication = {
     message: "[First Model] provided no prediction.",

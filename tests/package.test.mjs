@@ -234,6 +234,7 @@ test("init.js registers the five commands through a stub WindowContext", async (
     Version: "2.6.0",
     Platform: "macos",
     Announce: () => {},
+    ReducedMotion: () => false,
   })
   const Store = bindCheck("Store", {
     Memory(name, initial) {

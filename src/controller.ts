@@ -2,10 +2,14 @@ import type { Reply, EscalationOffer } from "./feedback.ts"
 export type Snapshot = { key?: string; eligible: boolean; draft: string }
 export type Activity = { kind: "initial" } | { kind: "alternative"; name: string }
 export type Communication = { message: string; offer?: EscalationOffer; pending?: boolean; activity?: Activity }
-export function communicationText(value: Communication, reducedMotion = false, shortcut = "Alt+Shift+P"): string {
+export type ActivityMeter = { prefix: string; frames: readonly string[] }
+export const terminalMeter: ActivityMeter = { prefix: "\uFFFB", frames: ["▰▱▱", "▱▰▱", "▱▱▰"] }
+// Text-presentation dots (U+FE0E) for the Desktop ghost, which has no U+FFFB glyph.
+export const desktopMeter: ActivityMeter = { prefix: "", frames: ["\u26AB\uFE0E\u26AA\uFE0E\u26AA\uFE0E", "\u26AA\uFE0E\u26AB\uFE0E\u26AA\uFE0E", "\u26AA\uFE0E\u26AA\uFE0E\u26AB\uFE0E"] }
+export function communicationText(value: Communication, reducedMotion = false, shortcut = "Alt+Shift+P", meter: ActivityMeter = terminalMeter): string {
   if (!value.activity) return value.message && value.offer ? `${value.message}\n${shortcut}: try [${value.offer.name}].` : value.message
-  const indicator = reducedMotion ? "…" : ["▰▱▱", "▱▰▱", "▱▱▰"][Math.floor(Date.now() / 200) % 3]
-  return "\uFFFB" + indicator + (value.activity.kind === "alternative" ? " " + value.activity.name : "")
+  const indicator = reducedMotion ? "…" : meter.frames[Math.floor(Date.now() / 200) % meter.frames.length]
+  return meter.prefix + indicator + (value.activity.kind === "alternative" ? " " + value.activity.name : "")
 }
 export type ControllerIO = { predict(signal: AbortSignal, escalation?: string): Promise<Reply & { communication?: Communication }>; paint(text: string | undefined): boolean; insert(text: string): boolean; communicate?(value: Communication | undefined): void }
 export function createController(io: ControllerIO) {

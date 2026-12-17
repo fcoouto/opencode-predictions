@@ -131,6 +131,7 @@ export function createHost(ctx: WindowContext): DesktopHost {
           return false
         }
       },
+      reducedMotion: () => App.ReducedMotion(),
       platform: App.Platform,
     },
     app: {

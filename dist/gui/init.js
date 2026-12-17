@@ -436,11 +436,13 @@ function createSessionState(host) {
 }
 
 // src/controller.ts
-function communicationText(value, reducedMotion = false, shortcut = "Alt+Shift+P") {
+var terminalMeter = { prefix: "\uFFFB", frames: ["\u25B0\u25B1\u25B1", "\u25B1\u25B0\u25B1", "\u25B1\u25B1\u25B0"] };
+var desktopMeter = { prefix: "", frames: ["\u26AB\uFE0E\u26AA\uFE0E\u26AA\uFE0E", "\u26AA\uFE0E\u26AB\uFE0E\u26AA\uFE0E", "\u26AA\uFE0E\u26AA\uFE0E\u26AB\uFE0E"] };
+function communicationText(value, reducedMotion = false, shortcut = "Alt+Shift+P", meter = terminalMeter) {
   if (!value.activity) return value.message && value.offer ? `${value.message}
 ${shortcut}: try [${value.offer.name}].` : value.message;
-  const indicator = reducedMotion ? "\u2026" : ["\u25B0\u25B1\u25B1", "\u25B1\u25B0\u25B1", "\u25B1\u25B1\u25B0"][Math.floor(Date.now() / 200) % 3];
-  return "\uFFFB" + indicator + (value.activity.kind === "alternative" ? " " + value.activity.name : "");
+  const indicator = reducedMotion ? "\u2026" : meter.frames[Math.floor(Date.now() / 200) % meter.frames.length];
+  return meter.prefix + indicator + (value.activity.kind === "alternative" ? " " + value.activity.name : "");
 }
 function createController(io) {
   let current = { eligible: false, draft: "" };
@@ -673,7 +675,7 @@ function createDesktopAdapter(host) {
     },
     communicate(value) {
       if (disposed) return;
-      const text = value && communicationText(value, true, shortcut);
+      const text = value && communicationText(value, host.system.reducedMotion(), shortcut, desktopMeter);
       if (!text) {
         if (shown?.kind === "status") {
           clear();
@@ -3466,6 +3468,7 @@ function createHost(ctx) {
           return false;
         }
       },
+      reducedMotion: () => App.ReducedMotion(),
       platform: App.Platform
     },
     app: {

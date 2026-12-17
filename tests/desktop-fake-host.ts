@@ -181,6 +181,7 @@ export function createFakeHost(overrides: FakeHostOverrides = {}): FakeHost {
       randomID: () => `fake-id-${++nextID}`,
       reveal: () => true,
       openPath: () => true,
+      reducedMotion: () => false,
       platform: "macos",
     },
     app: {
