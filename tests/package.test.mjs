@@ -107,7 +107,7 @@ test("desktop part is a Psychoscript manifest with one CommonJS file", async () 
   assert.equal(typeof mod.exports.fn, "function")
 })
 
-test("init.js registers the five commands through a stub WindowContext", async () => {
+test("init.js registers the prediction commands through a stub WindowContext", async () => {
   const init = await readFile("dist/gui/init.js", "utf8")
   const shared = {
     "@opencode/plugin": { defineWindow: fn => ({ half: "window", fn }) },
@@ -285,8 +285,9 @@ test("init.js registers the five commands through a stub WindowContext", async (
   try {
     assert.deepEqual(
       addedCommands.map(command => command.id).sort(),
-      ["accept", "request", "request-shortcut", "setup", "status"],
+      ["accept", "accept-right", "request", "request-shortcut", "setup", "status"],
     )
+    assert.equal(addedCommands.find(command => command.id === "accept-right").bind, "right")
     assert.deepEqual(
       addedDialogs.map(dialog => dialog.id).sort(),
       ["prediction-status", "predictions-pattern"],

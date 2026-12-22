@@ -1848,8 +1848,10 @@ var tui_default = Plugin.define({
       { id: "predictions.request", title: "Predict next prompt", group: "Predictions", palette: true, run: () => client.request() },
       { id: "predictions.status", title: "Prediction status and preview", group: "Predictions", palette: true, run: () => client.status() }
     ] }));
+    const accept = () => client.accept() ? void 0 : false;
     ctx.keymap.layer(() => ({ priority: 20, commands: [
-      { id: "predictions.accept", bind: "tab", run: () => client.accept() ? void 0 : false },
+      { id: "predictions.accept", bind: "tab", run: accept },
+      { id: "predictions.accept-right", bind: "right", run: accept },
       { id: "predictions.request-shortcut", title: "Predict next prompt", bind: "alt+shift+p", run: () => client.requestFromShortcut() }
     ] }));
     const stopSetup = registerSetupTUI(ctx, () => client.status());

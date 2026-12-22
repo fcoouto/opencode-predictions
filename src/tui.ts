@@ -64,8 +64,10 @@ export default Plugin.define({
       { id: "predictions.request", title: "Predict next prompt", group: "Predictions", palette: true, run: () => client.request() },
       { id: "predictions.status", title: "Prediction status and preview", group: "Predictions", palette: true, run: () => client.status() },
     ] }))
+    const accept = () => client.accept() ? undefined : false
     ctx.keymap.layer(() => ({ priority: 20, commands: [
-      { id: "predictions.accept", bind: "tab", run: () => client.accept() ? undefined : false },
+      { id: "predictions.accept", bind: "tab", run: accept },
+      { id: "predictions.accept-right", bind: "right", run: accept },
       { id: "predictions.request-shortcut", title: "Predict next prompt", bind: "alt+shift+p", run: () => client.requestFromShortcut() },
     ] }))
     const stopSetup = registerSetupTUI(ctx, () => client.status())

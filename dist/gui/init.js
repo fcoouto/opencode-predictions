@@ -3293,13 +3293,22 @@ function startDesktopPlugin(host, register) {
       ]);
     }
   });
+  const accept = () => !disposed && adapter.canAccept() && client.accept() ? void 0 : false;
   register.command({
     id: "accept",
     title: "Accept prompt prediction",
     bind: "tab",
     editable: true,
     hidden: true,
-    run: () => !disposed && adapter.canAccept() && client.accept() ? void 0 : false
+    run: accept
+  });
+  register.command({
+    id: "accept-right",
+    title: "Accept prompt prediction (Right Arrow)",
+    bind: "right",
+    editable: true,
+    hidden: true,
+    run: accept
   });
   register.command({
     id: "request",

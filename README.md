@@ -81,7 +81,7 @@ If the model you want is missing, see [No models appear or match](#no-models-app
 ### 3. Try it
 
 Send a prompt and wait for the reply to finish. If a suggestion appears, press
-<kbd>Tab</kbd> to add it to your draft, or keep typing to ignore it.
+<kbd>Tab</kbd> or <kbd>→</kbd> to add it to your draft, or keep typing to ignore it.
 
 If no suggestion appears, see [Troubleshooting](#troubleshooting).
 
@@ -124,9 +124,9 @@ Replace `opencode-predictions` in the install command or `plugins` array with
 
 ### Keyboard shortcuts
 
-- **Accept for editing:** <kbd>Tab</kbd> adds the visible suggestion to your
-  draft. It never sends it. On Desktop, Tab inserts the full text even if the
-  preview ends in an ellipsis.
+- **Accept for editing:** <kbd>Tab</kbd> or <kbd>→</kbd> adds the visible suggestion
+  to your draft. Neither key sends it. On Desktop, both insert the full text
+  even if the preview ends in an ellipsis.
 
 - **Ask for a suggestion:** With the empty prompt box focused, press
   <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd>
@@ -153,7 +153,7 @@ In **Predictions Setup → Behavior**, leave **Enable Predictions** on, turn
 <summary><strong>When suggestions hide, return, or stay unavailable</strong></summary>
 
 Typing hides the suggestion without discarding it. Escape keeps its normal host
-behavior. Tab keeps its native behavior when no valid suggestion
+behavior. Tab and Right Arrow keep their native behavior when no valid suggestion
 is visible. Suggestions do not appear in shell mode, during IME composition, in
 menus/dialogs, or while permission/form input is pending.
 
