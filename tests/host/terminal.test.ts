@@ -7,7 +7,7 @@ import { parse } from "jsonc-parser"
 import { resolve, join } from "node:path"
 import { createFixture, isPredictionCall } from "./fixture.mjs"
 
-for (const automatic of [true, false]) test(`real CLI PTY ${automatic ? "automatically" : "via Alt+Shift+P"} shows a ghost and Tab edits without running a prompt`, { timeout: 80000 }, async () => {
+for (const [automatic, acceptKey] of [[true, "tab"], [false, "right"]] as const) test(`real CLI PTY ${automatic ? "automatically" : "via Alt+Shift+P"} shows a ghost and ${acceptKey} edits without running a prompt`, { timeout: 80000 }, async () => {
   await using fixture = await createFixture(process.env.PREDICTIONS_PACKAGE, { automatic })
   const session = await fixture.api.session.create({ location: { directory: fixture.directory }, model: { providerID: "fixture", id: "model" } })
   await fixture.api.session.prompt({ sessionID: session.id, text: "Fix the assertion." })
@@ -15,8 +15,8 @@ for (const automatic of [true, false]) test(`real CLI PTY ${automatic ? "automat
   const initial = fixture.calls.filter(call => !isPredictionCall(call)).length
   const observation = join(fixture.root, "draft.json")
   const config = { ...fixture.config, plugins: [...fixture.config.plugins, { package: resolve("tests/host/observer") }] }
-  const { stdout } = await promisify(execFile)("python3", [resolve("tests/host/terminal.py"), process.env.OPENCODE_BIN ?? "opencode", session.id, fixture.directory, observation], { env: { ...fixture.env, OPENCODE_CONFIG_CONTENT: JSON.stringify(config), PREDICTIONS_OBSERVER: observation, PREDICTIONS_MANUAL_TEST: automatic ? "0" : "1" }, timeout: 65000, maxBuffer: 1024 * 1024 })
-  assert.equal(JSON.parse(stdout).typedInputPreserved, true)
+  const { stdout } = await promisify(execFile)("python3", [resolve("tests/host/terminal.py"), process.env.OPENCODE_BIN ?? "opencode", session.id, fixture.directory, observation], { env: { ...fixture.env, OPENCODE_CONFIG_CONTENT: JSON.stringify(config), PREDICTIONS_OBSERVER: observation, PREDICTIONS_MANUAL_TEST: automatic ? "0" : "1", PREDICTIONS_ACCEPT_KEY: acceptKey }, timeout: 65000, maxBuffer: 1024 * 1024 })
+  assert.deepEqual(JSON.parse(stdout), { acceptedDraft: "Run the targeted tests.", typedInputPreserved: true, rightMovedCursor: true })
   assert.equal(fixture.calls.filter(call => !isPredictionCall(call)).length, initial)
 })
 

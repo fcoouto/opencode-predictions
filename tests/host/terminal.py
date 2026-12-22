@@ -350,11 +350,14 @@ try:
             observe("")
         wait_placeholder("Run the targeted tests.")
         observe("")
-        os.write(master, b"\t")
+        accept_key = b"\x1b[C" if os.environ.get("PREDICTIONS_ACCEPT_KEY") == "right" else b"\t"
+        os.write(master, accept_key)
         observe("Run the targeted tests.")
         os.write(master, b"\x01\x0bmy own prompt\t")
         observe("my own prompt")
-        print(json.dumps({"ghost": True, "tabDraft": "Run the targeted tests.", "typedInputPreserved": True}))
+        os.write(master, b"\x01\x1b[CX")
+        observe("mXy own prompt")
+        print(json.dumps({"acceptedDraft": "Run the targeted tests.", "typedInputPreserved": True, "rightMovedCursor": True}))
 finally:
     child.terminate()
     try:

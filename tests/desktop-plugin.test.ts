@@ -192,17 +192,22 @@ function collectText(node: unknown): string[] {
   return texts
 }
 
-test("registers accept, request-shortcut, request, status and setup with 0.5.0 titles, groups and binds", () => {
+test("registers both acceptance shortcuts without adding them to the palette", () => {
   const h = createHarness()
   const plugin = h.mount()
   try {
-    assert.deepEqual([...h.commands.keys()].sort(), ["accept", "request", "request-shortcut", "setup", "status"])
+    assert.deepEqual([...h.commands.keys()].sort(), ["accept", "accept-right", "request", "request-shortcut", "setup", "status"])
 
-    const accept = h.commands.get("accept")!
-    assert.equal(accept.title, "Accept prompt prediction")
-    assert.equal(accept.bind, "tab")
-    assert.equal(accept.editable, true)
-    assert.equal(accept.hidden, true)
+    for (const [id, bind, title] of [
+      ["accept", "tab", "Accept prompt prediction"],
+      ["accept-right", "right", "Accept prompt prediction (Right Arrow)"],
+    ]) {
+      const accept = h.commands.get(id)!
+      assert.equal(accept.title, title)
+      assert.equal(accept.bind, bind)
+      assert.equal(accept.editable, true)
+      assert.equal(accept.hidden, true)
+    }
 
     const shortcut = h.commands.get("request-shortcut")!
     assert.equal(shortcut.title, "Predict next prompt")
@@ -235,7 +240,7 @@ test("registers accept, request-shortcut, request, status and setup with 0.5.0 t
   }
 })
 
-test("Tab inserts the full prediction and Alt+Shift+P requests historical state without enabling automatic generation", async () => {
+for (const [key, id] of [["Tab", "accept"], ["Right Arrow", "accept-right"]]) test(`${key} inserts the full prediction requested for historical state`, async () => {
   const revision = Date.now() - 86_400_000
   const h = createHarness()
   const session = setupHealthySession(h.host, {
@@ -260,7 +265,9 @@ test("Tab inserts the full prediction and Alt+Shift+P requests historical state 
     await waitMs(150)
 
     assert.equal(h.host.calls.rpc.filter(c => c.method === "predict").length, 0)
-    assert.equal(h.commands.get("accept")!.run(), false)
+    const accept = h.commands.get(id)!
+    assert.ok(accept)
+    assert.equal(accept.run(), false)
 
     const shortcutResult = h.commands.get("request-shortcut")!.run()
     assert.notEqual(shortcutResult, false)
@@ -280,10 +287,10 @@ test("Tab inserts the full prediction and Alt+Shift+P requests historical state 
     assert.equal(typeof input.requestID, "string")
     assert.equal(h.host.composer.text(), "")
 
-    assert.equal(h.commands.get("accept")!.run(), undefined)
+    assert.equal(accept.run(), undefined)
     assert.equal(h.host.composer.text(), "Continue the old conversation.\nKeep formatting.")
     assert.deepEqual(h.host.calls.inserted, ["Continue the old conversation.\nKeep formatting."])
-    assert.equal(h.commands.get("accept")!.run(), false)
+    assert.equal(accept.run(), false)
   } finally {
     plugin.dispose()
   }

@@ -142,7 +142,10 @@ test("terminal shortcut requests historical state without enabling automatic gen
   } finally { if (typeof stop === "function") stop() }
 })
 
-test("terminal communications pass Tab through and only the request shortcut escalates", async t => {
+for (const [key, id, bind] of [
+  ["Tab", "predictions.accept", "tab"],
+  ["Right Arrow", "predictions.accept-right", "right"],
+]) test(`terminal ${key} inserts a suggestion but passes through during generation and editing`, async t => {
   const previous = process.env.OPENCODE_CLI_CONFIG_CONTENT
   process.env.OPENCODE_CLI_CONFIG_CONTENT = '{"animations":false}'
   t.after(() => { if (previous === undefined) delete process.env.OPENCODE_CLI_CONFIG_CONTENT; else process.env.OPENCODE_CLI_CONFIG_CONTENT = previous })
@@ -169,12 +172,15 @@ test("terminal communications pass Tab through and only the request shortcut esc
     assert.doesNotMatch(frame, /Ask another|Alt\+Shift|quota|Next model/)
     assert.equal(editor.plainText, "")
     assert.equal(requests.length, 1)
+    const accept = commands.get(id)
+    assert.ok(accept)
+    assert.equal(accept.bind, bind)
     commands.get("predictions.request-shortcut").run()
     await screen.renderOnce()
     assert.equal(editor.placeholder, "\uFFFB… Next model")
     assert.match(screen.captureCharFrame(), /… Next model/)
     assert.doesNotMatch(screen.captureCharFrame(), /Original prediction|Asking|quota/)
-    assert.equal(commands.get("predictions.accept").run(), false)
+    assert.equal(accept.run(), false)
     assert.equal(editor.plainText, "")
     commands.get("predictions.request-shortcut").run()
     assert.equal(requests.length, 2)
@@ -182,7 +188,9 @@ test("terminal communications pass Tab through and only the request shortcut esc
     await new Promise(resolve => setImmediate(resolve))
     assert.equal(requests[1].escalation, "next")
     assert.equal(requests[1].manual, true)
-    assert.equal(commands.get("predictions.accept").run(), undefined)
+    assert.equal(accept.run(), undefined)
+    assert.equal(editor.plainText, "Run the tests.")
+    assert.equal(accept.run(), false)
     assert.equal(editor.plainText, "Run the tests.")
     assert.equal(submissions, 0)
   } finally { if (typeof stop === "function") stop() }
